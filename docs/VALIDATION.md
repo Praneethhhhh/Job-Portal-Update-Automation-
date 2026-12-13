@@ -1,5 +1,34 @@
 # Validation and release checklist
 
+## V2 reviewer acceptance checklist
+
+Each check below is required before declaring V2 ready for the specific release stage. Mock both accounts in fixtures with separate sessions and state directories. Use a controlled clock and capture reservations, browser open/close, Save calls, and account labels.
+
+| Check | Required evidence |
+| --- | --- |
+| V2-01. Shared schedule and browser | Both accounts succeed under the same batch ID with one next scheduled time. Primary closes before sister opens. Eligible restoration goes first. Manual login or verification cannot overlap any scheduled browser. Sign-in, wake, and restart do not replay batches. |
+| V2-02. Account isolation | Wrong, missing, ambiguous, and duplicate identities prevent account writes, including recovery and identity changes between saves. History, state, validation, cursor, and cookies never cross slots. Test equal display names to ensure identity binding uses a different stable value. |
+| V2-03. Failures and restart | Trigger a transient primary failure and verify that its single retry waits 60 seconds after failure. Verify sister starts at least 60 seconds after primary finishes its turn, then exercises the same retry rule. Cover expiry, CAPTCHA, conflict, corrupt state, response restrictions, rate limiting, browser-close failure, and Off between accounts. Interrupt after reservation, after temporary save, and after one account completes. Verify each result is counted once and active holds survive restart. |
+| V2-04. Controls and redaction | The dashboard shows one global switch, one scheduled batch time, and independent status and activity. A failure reading one slot leaves the other visible. Check loopback protections, account-scoped cursors, explicit resumes, and redaction of private values in API, CLI, and history. |
+| V2-05. Upgrade and rollback | Start with copied fixture files in the v1 layout, including an active cooldown and pending recovery. Enable and disable the sister slot and verify that both histories, current budgets, and pending journals remain usable. Confirm old unqualified commands target primary. |
+| V2-06. Live release | In normal Windows, run the whole test suite. In the approved live setup, verify site permission, bind both accounts, complete read-only and supervised checks for each, and observe one shared scheduled batch. Record exact restoration, separate success entries, and one subsequent scheduled time. |
+
+The pre-implementation test run in the planning workspace hit Windows sandbox hard-link errors and browser launch failures. Run the baseline and V2 suites in a normal Windows environment for review. The existing single-account workflow has been exercised by the owner in daily use. New installations require their own supervised validation for each enabled account.
+
+### Windows evidence from the V2 worktree
+
+| Check | Evidence |
+| --- | --- |
+| Shared cadence and retry | The Windows suite covers shared cutoff and membership, the full retry delay, a busy browser without a consumed attempt, wake while a slot is pending, and expiry during reservation. The dashboard timer test verifies that a new target applies only to the next batch and that a target of five minutes produces a five to ten minute interval. |
+| Isolation and recovery | Local tests cover distinct bindings, identity changes before Save, recovery priority, sister login failure while primary continues, worker interruption after budget persistence, and preserving sister state on return to primary-only operation. |
+| Dashboard and controls | Local tests cover activation readiness, independent account status, named summaries shown together, account-scoped cursors, and protected resume with the batch and activation preserved. |
+| Installed Windows tasks | Both tasks are enabled, run as the signed-in user at least privilege, and use the pinned, signature-verified Node binary. The worker has sign-in, unlock, wake, and watchdog triggers. The marker task has sign-in and wake triggers. Both tasks started automatically after reboot. The installer verifies the parent directory chain, and both live tasks were moved to a protected installation. |
+| Live cutover | Both accounts passed supervised saves and exact restoration in visible mode. The protected worker waited out the existing cooldown and completed both accounts in the same unattended batch. Exact restoration was verified for both and the second account started 61 seconds after the first finished. |
+
+The local tests use fixtures or intercepted browser requests. The supervised and unattended results in the table were verified separately on the installed Windows worker.
+
+The sections below record historical v1 validation and release work.
+
 ## Phase 2 results
 
 The suite contains state/policy/history/control tests, Phase 3 verification tests and 13 real headless Edge tests against intercepted mock routes. These cover the full two-save cycle, same-URL wrong dialog, unchanged other fields, CAPTCHA, lost confirmation/restoration, validation rejection and rate limiting. Regression cases cover login-interrupted navigation/clicks, CAPTCHA/access-restriction interruptions, uninspectable pages, a normal transient click failure, a 90-second failure followed by a full 60-second delay, late-window failures and legacy timestamp migration. No production account or Naukri request is used. Live selectors, site permission, Chrome login and scheduling remain unverified. Dashboard On/Off UI is Phase 4; Phase 2 checks the persisted activation flag before attempts and retries.

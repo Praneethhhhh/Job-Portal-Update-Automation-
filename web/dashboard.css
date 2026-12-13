@@ -12,3 +12,18 @@ main{width:100%;max-width:1440px;margin:auto;padding:44px 48px 24px}header{displ
 .empty{text-align:center;padding:34px 20px 44px;color:#718099}.empty-icon{display:grid;place-items:center;width:38px;height:38px;background:#f0f4fa;color:#718099;border-radius:50%;margin:auto}.empty h3{font-size:1rem;color:#40516d;margin:14px 0 4px;font-weight:600}.empty p{font-size:.875rem;margin:0}footer{display:flex;justify-content:space-between;gap:16px;font-size:.75rem;color:#718099;margin-top:24px;line-height:1.6}
 @media(min-width:1500px){main{padding:54px 64px}}@media(max-width:1000px){.shell{grid-template-columns:176px 1fr}aside{padding:32px 18px}main{padding:32px 24px}.metrics{gap:12px}.metric{padding:20px 16px}.details{gap:18px}}
 @media(max-width:720px){.shell{display:block}aside{padding:16px 20px;display:block}.brand{font-size:.9375rem}.brand br{display:none}.brand-mark{width:32px;height:32px;font-size:1.125rem}.nav-current,.aside-note{display:none}main{padding:26px 16px}h1{font-size:1.8rem}.timezone{display:none}.control-card{padding:20px;gap:0 15px}.control-copy h2{font-size:1.2rem}.activation{gap:8px;font-size:.875rem}.metrics{grid-template-columns:1fr;gap:12px}.metric{display:grid;grid-template-columns:1fr auto;padding:18px 20px}.metric-label{margin-bottom:0}.metric-value{grid-column:2;grid-row:1/3;font-size:2rem;align-self:center}.metric p{grid-column:1}.budget-value small{display:block;font-size:.8125rem}.details{grid-template-columns:1fr;gap:22px;padding:8px 4px 24px}.details .metric-label{margin-bottom:8px}.details p{max-width:none}footer{display:block}footer span{display:block}}
+.account-overview{grid-template-columns:repeat(2,minmax(0,1fr))}
+.account-card,.schedule-card{background:#fff;border:1px solid #dce3ee;border-radius:14px;padding:22px}
+.account-heading,.schedule-card{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.account-heading h3,.schedule-card h2{margin:0;font-size:1.1rem}
+.account-badge{background:#f1f4f8;border-radius:18px;padding:5px 9px;color:#40516d;font-size:.75rem;font-weight:650}
+.account-badge.ready{background:#e3f4ee;color:#186b57}
+.account-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 14px;margin:20px 0}
+.account-metrics dt{font-size:.8125rem;color:#64718a;margin-bottom:4px}
+.account-metrics dd{margin:0;font-size:1.8rem;font-weight:650;letter-spacing:-.035em;font-variant-numeric:tabular-nums}
+.account-metrics dd.completed{color:#137766}
+.account-footer{border-top:1px solid #e8edf4;padding-top:10px}.account-footer p,.schedule-card p{font-size:.8125rem;color:#64718a;margin:4px 0 0}
+.schedule-card{margin:18px 0}.schedule-input{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:.875rem}
+#schedule-minutes,#account-select{font:inherit;border:1px solid #dce3ee;border-radius:7px;background:white;color:#1d2b43;padding:7px 8px}
+#schedule-minutes{width:4.75rem}#account-picker{padding-inline:4px;justify-content:flex-start;gap:10px;flex-wrap:wrap}
+@media(max-width:800px){.account-overview{grid-template-columns:1fr}}

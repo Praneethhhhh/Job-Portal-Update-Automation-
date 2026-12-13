@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireLock, readJson, writeJson } from '../src/core.js';
+import { holdBatch } from '../src/batch.js';
 import { createCycle } from '../src/cycle.js';
 import { WorkflowError } from '../src/errors.js';
 import { checkSetup, configurationId, readVerification, verificationStatus, verifyDryRun, verifyCycle } from '../src/verification.js';
@@ -28,6 +29,15 @@ async function fixture(fn) {
   try { await fn({ directory, config, adapter, options, dryRuns }); }
   finally { await fs.rm(directory, { recursive: true, force: true }); }
 }
+
+test('dry-run does not open the browser while the shared account hold is active', async () => fixture(async ({ directory, adapter, options }) => {
+  const shared = path.join(directory, 'shared');
+  await holdBatch(shared, 'access-restricted', Date.now() + 60000);
+  adapter.dryRun = async () => assert.fail('dry-run contacted the profile under a shared hold');
+  const result = await verifyDryRun({ ...options, shared });
+  assert.equal(result.reason, 'shared-hold');
+  assert.equal((await readVerification(directory)).checks.visibleDryRun, undefined);
+}));
 
 test('dry-run evidence is redacted and does not reserve budget or write profile', async () => fixture(async ({ directory, config, adapter, options, dryRuns }) => {
   config.enabled = false;
@@ -82,6 +92,16 @@ test('live save requires the configured dry-run and strict boolean activation', 
     await assert.rejects(verifyCycle({ ...options, config: invalid }), /Saving requires/);
   }
   assert.equal(adapter.saves, 0);
+}));
+
+test('an explicitly supervised check can run once while scheduling stays Off', async () => fixture(async ({ config, adapter, options, dryRuns }) => {
+  config.enabled = false;
+  await dryRuns();
+  assert.equal((await verifyCycle({ ...options, allowOff: true })).outcome, 'passed');
+  assert.equal(config.enabled, false);
+  assert.equal(adapter.saves, 2);
+  assert.equal((await verifyCycle({ ...options, allowOff: true })).outcome, 'skipped');
+  assert.equal(adapter.saves, 2);
 }));
 
 test('full supervised cycle passes once; cooldown skip preserves its evidence', async () => fixture(async ({ directory, config, adapter, options, dryRuns }) => {

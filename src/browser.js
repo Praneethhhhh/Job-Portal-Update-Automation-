@@ -1,17 +1,36 @@
 import { chromium } from 'playwright';
 import { WorkflowError } from './errors.js';
+import { accountContext, acquireBrowserLock, hasAccountBinding, verifyAccountIdentity } from './accounts.js';
+import { holdBatch, readBatch } from './batch.js';
 import { setTimeout as pauseFor } from 'node:timers/promises';
 
-export function createBrowserAdapter(page, config, { discoverSuccess = false, pause = pauseFor } = {}) {
+export function createBrowserAdapter(page, config, { account, discoverSuccess = false, pause = pauseFor } = {}) {
   const s = config.selectors;
   const postSaveDelayMs = config.postSaveDelayMs ?? 5000;
   if (!Number.isFinite(postSaveDelayMs) || postSaveDelayMs < 5000 || postSaveDelayMs > 120000) throw new WorkflowError('invalid-post-save-delay');
   page.setDefaultTimeout(config.timeoutMs);
   let verifiedName = null;
   let restricted = false;
-  page.on('response', response => { if ([403, 429].includes(response.status())) restricted = true; });
+  let retryAt;
+  page.on('response', response => {
+    const status = response.status();
+    if (![403, 429, 503].includes(status)) return;
+    const value = response.headers()['retry-after']?.trim();
+    if (status === 503 && !value) return;
+    const request = response.request();
+    if (new URL(response.url()).origin !== new URL(config.profileUrl).origin ||
+        !['document', 'fetch', 'xhr'].includes(request.resourceType())) return;
+    restricted = true;
+    if (!value) return;
+    const deadline = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : Date.parse(value);
+    if (Number.isSafeInteger(deadline)) retryAt = Math.max(retryAt ?? 0, deadline);
+  });
+  async function rejectRestriction() {
+    try { if (account) await holdBatch(account.local, 'access-restricted', retryAt); }
+    finally { throw new WorkflowError('access-restricted'); }
+  }
   async function challenge() {
-    if (restricted) throw new WorkflowError('access-restricted');
+    if (restricted) await rejectRestriction();
     const current = new URL(page.url());
     if (current.protocol !== 'https:' || current.origin !== new URL(config.profileUrl).origin) {
       throw new WorkflowError('unexpected-profile-origin');
@@ -30,6 +49,7 @@ export function createBrowserAdapter(page, config, { discoverSuccess = false, pa
   async function guarded(operation) {
     try { return await operation(); }
     catch (error) {
+      if (restricted) await rejectRestriction();
       if (error instanceof WorkflowError) throw error;
       // Navigation and clicks can fail because authentication changed underneath
       // them. Never turn those interruptions into transient automatic retries.
@@ -42,13 +62,32 @@ export function createBrowserAdapter(page, config, { discoverSuccess = false, pa
       throw new WorkflowError('browser-operation-failed', true);
     }
   }
-  async function editor(reopen) {
-    if (reopen) {
-      const response = await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
-      if ([403, 429].includes(response?.status())) throw new WorkflowError('access-restricted');
-      if (response?.status() >= 500) throw new WorkflowError('site-unavailable', true);
+  async function navigate() {
+    const response = await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
+    if (restricted || [403, 429].includes(response?.status())) await rejectRestriction();
+    if (response?.status() >= 500) throw new WorkflowError('site-unavailable', true);
+  }
+  async function checkIdentity(bind = false) {
+    if (!bind && (!account || (!account.identityRequired && !await hasAccountBinding(account)))) return;
+    if (!account || typeof s.identity !== 'string' || !s.identity.trim()) throw new WorkflowError('account-identity-unavailable');
+    await challenge();
+    let identifier;
+    try {
+      const candidate = page.locator(s.identity);
+      await candidate.waitFor({ state: 'visible' });
+      identifier = (await candidate.innerText()).trim();
+      if (await candidate.count() !== 1 || !await candidate.isVisible()) throw new Error();
+    } catch {
+      await challenge();
+      throw new WorkflowError('account-identity-unavailable');
     }
     await challenge();
+    await verifyAccountIdentity(account, identifier, { bind });
+  }
+  async function editor(reopen) {
+    if (reopen) await navigate();
+    await challenge();
+    await checkIdentity();
     let modal = page.locator(s.editor);
     if (await modal.filter({ visible: true }).count()) {
       if (await title(modal).count() !== 1) {
@@ -86,6 +125,12 @@ export function createBrowserAdapter(page, config, { discoverSuccess = false, pa
       })), s.name);
   }
   return {
+    async bindIdentity() {
+      return guarded(async () => {
+        await navigate();
+        await checkIdentity(true);
+      });
+    },
     async readName() {
       // Reuse the independent server read just performed by saveName exactly
       // once. The coordinator need not reload the same profile a second time.
@@ -117,6 +162,7 @@ export function createBrowserAdapter(page, config, { discoverSuccess = false, pa
         if (config.confirmationMode === 'persisted-editor') {
           // Naukri may omit the second toast. Closing alone is never success:
           // navigate afresh and verify the server-persisted Name before returning.
+          await checkIdentity();
           await unique(title(modal));
           if (await name.inputValue() !== next || JSON.stringify(await otherFields(modal)) !== before) throw new WorkflowError('editor-changed-before-save');
           await challenge();
@@ -132,6 +178,7 @@ export function createBrowserAdapter(page, config, { discoverSuccess = false, pa
         const beforeSuccess = discoverSuccess && !s.success ? await page.evaluate(visibleSuccess, { phrases: successPhrases }) : [];
         if (s.success) await page.locator(s.success).waitFor({ state: 'hidden' });
         await challenge();
+        await checkIdentity();
         await unique(title(modal));
         if (await name.inputValue() !== next || JSON.stringify(await otherFields(modal)) !== before) throw new WorkflowError('editor-changed-before-save');
         const submittedAt = Date.now();
@@ -176,34 +223,86 @@ export async function minimizeBrowserWindow(page) {
   }
 }
 
-export function lazyBrowserAdapter(directory, config, options) {
-  let context, adapter;
+const launchPersistent = (...args) => chromium.launchPersistentContext(...args);
+
+export async function launchAccountBrowser(account, options, launch = launchPersistent) {
+  return launchLockedBrowser(account, options, launch, await acquireBrowserLock(account.local));
+}
+
+async function launchLockedBrowser(account, options, launch, release) {
+  let context;
+  try {
+    context = await launch(account.browserDirectory, { ...options, channel: account.config.browserChannel ?? 'msedge' });
+  } catch (error) {
+    await release();
+    throw error;
+  }
+  let closing;
+  return { context, close: () => closing ??= (async () => {
+    try { await context.close(); }
+    catch {
+      try { await holdBatch(account.local, 'browser-close-unconfirmed'); }
+      finally { throw new WorkflowError('browser-close-unconfirmed'); }
+    }
+    await release();
+  })() };
+}
+
+export function lazyBrowserAdapter(local, config, options) {
+  const account = options?.account ?? accountContext(local, config);
+  let session, adapter, unlockBrowser;
+  async function reserveBrowser() {
+    if (!session && !unlockBrowser) unlockBrowser = await acquireBrowserLock(account.local);
+  }
   async function get() {
-    if (!context) {
+    if (!session) {
       try {
-        context = await chromium.launchPersistentContext(directory, { channel: config.browserChannel ?? 'msedge', headless: config.headless, viewport: { width: 1280, height: 900 } });
-      } catch { throw new WorkflowError('browser-launch-failed', true); }
+        await reserveBrowser();
+        const release = unlockBrowser;
+        unlockBrowser = null;
+        session = await launchLockedBrowser(account, {
+          headless: config.headless, viewport: { width: 1280, height: 900 }
+        }, launchPersistent, release);
+      } catch (error) {
+        if (error.code === 'EEXIST') throw new WorkflowError('browser-busy', true);
+        throw new WorkflowError('browser-launch-failed', true);
+      }
+      const { context } = session;
       const page = context.pages()[0] ?? await context.newPage();
       if (options?.minimize && config.headless !== true) {
         try { await minimizeBrowserWindow(page); }
         catch {
           try {
-            await context.close();
-            context = null;
+            await session.close();
+            session = null;
           } catch {
             // Leave the context available for the caller's cleanup.
           }
           throw new WorkflowError('browser-minimize-failed');
         }
       }
-      adapter = createBrowserAdapter(page, config, options);
+      adapter = createBrowserAdapter(page, config, { ...options, account });
     }
     return adapter;
   }
   return {
+    reserveBrowser,
     readName: async () => (await get()).readName(),
-    saveName: async (...args) => (await get()).saveName(...args),
-    dryRun: async () => (await get()).dryRun(),
-    close: async () => { await context?.close(); context = null; adapter = null; }
+    saveName: async (...args) => {
+      if ((await readBatch(account.local)).hold) throw new WorkflowError('shared-hold');
+      return (await get()).saveName(...args);
+    },
+    dryRun: async () => {
+      await reserveBrowser();
+      if ((await readBatch(account.local)).hold) throw new WorkflowError('shared-hold');
+      return (await get()).dryRun();
+    },
+    close: async () => {
+      await session?.close();
+      await unlockBrowser?.();
+      session = null;
+      adapter = null;
+      unlockBrowser = null;
+    }
   };
 }

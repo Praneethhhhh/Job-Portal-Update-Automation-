@@ -19,6 +19,24 @@ function browser(initial) {
   };
 }
 
+test('a recovery journal cannot follow a replacement account binding', async () => fixture(async directory => {
+  const adapter = browser('Original');
+  const journal = path.join(directory, 'pending-cycle.json');
+  const identity = path.join(directory, 'identity.json');
+  const first = 'a'.repeat(64);
+  await writeJson(identity, { version: 1, fingerprint: first });
+  adapter.saveName = async () => { throw new WorkflowError('offline', true); };
+  await runCycle({ directory, adapter });
+  assert.equal((await readJson(journal)).accountFingerprint, first);
+  const replacement = browser('Original.');
+  await writeJson(identity, { version: 1, fingerprint: 'b'.repeat(64) });
+  const result = await runCycle({ directory, adapter: replacement, recoverOnly: true });
+  assert.equal(result.reason, 'account-identity-recovery-mismatch');
+  assert.equal(replacement.reads, 0);
+  assert.deepEqual(replacement.writes, []);
+  assert.equal((await readJson(journal)).accountFingerprint, first);
+}));
+
 test('a new Windows session starts one fresh cycle and anchors the next hour', async () => fixture(async directory => {
   const adapter = browser('Original');
   const start = Date.now();

@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { createBrowserAdapter, minimizeBrowserWindow } from '../src/browser.js';
+import { readBatch } from '../src/batch.js';
 import { runCycle } from '../src/cycle.js';
 import { readHistory, summarizeHistory } from '../src/history.js';
+import { accountContext, verifyAccountIdentity } from '../src/accounts.js';
 
 const config = {
   profileUrl: 'https://profile.test/profile?action=modalOpen', timeoutMs: 1500,
@@ -29,6 +31,7 @@ async function fixture(options, fn) {
       return route.fulfill({ json: { ok: true } });
     }
     return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><body>
+      <span id="account-identity">fixture-account</span>
       <button id="basic-edit">Edit Basic details</button>
       <button id="headline-edit">Edit headline</button>
       <div id="editor" role="dialog" hidden>
@@ -75,6 +78,78 @@ async function fixture(options, fn) {
   try { await fn({ directory, page, model, adapter: createBrowserAdapter(page, browserConfig, { pause: async () => {} }) }); }
   finally { await browser.close(); await fs.rm(directory, { recursive: true, force: true }); }
 }
+
+test('account identity must match before opening the editor and immediately before Save', async () => fixture({}, async ({ directory, page, model }) => {
+  const settings = { ...config, selectors: { ...config.selectors, identity: '#account-identity' } };
+  const account = accountContext(directory, settings);
+  const adapter = createBrowserAdapter(page, settings, { account, pause: async () => {} });
+  await assert.rejects(adapter.readName(), { code: 'account-identity-unbound', retryable: false });
+  assert.equal(await page.locator('#editor').isVisible(), false);
+  await verifyAccountIdentity(account, 'fixture-account', { bind: true });
+  assert.equal(await adapter.readName(), 'Original Name');
+  await page.evaluate(() => document.querySelector('#name').addEventListener('input', () => {
+    document.querySelector('#account-identity').textContent = 'other-account';
+  }));
+  await assert.rejects(adapter.saveName('Original Name', 'Original Name.'), {
+    code: 'account-identity-mismatch', retryable: false
+  });
+  assert.deepEqual(model.saves, []);
+}));
+
+for (const confirmationMode of ['persisted-editor', 'toast-and-editor']) {
+  test(`a field changed during the final identity check blocks Save in ${confirmationMode} mode`, async () => fixture({}, async ({ directory, page, model }) => {
+    const settings = { ...config, confirmationMode, selectors: { ...config.selectors, identity: '#account-identity' } };
+    const account = accountContext(directory, settings);
+    await verifyAccountIdentity(account, 'fixture-account', { bind: true });
+    const adapter = createBrowserAdapter(page, settings, { account, pause: async () => {} });
+    await adapter.readName();
+    const locator = page.locator.bind(page);
+    page.locator = selector => {
+      const result = locator(selector);
+      if (selector === settings.selectors.identity) {
+        const innerText = result.innerText.bind(result);
+        result.innerText = async () => {
+          await page.evaluate(() => {
+            if (document.querySelector('#name').value.endsWith('.')) document.querySelector('#salary').value = '900';
+          });
+          return innerText();
+        };
+      }
+      return result;
+    };
+    await assert.rejects(adapter.saveName('Original Name', 'Original Name.'), { code: 'editor-changed-before-save' });
+    assert.deepEqual(model.saves, []);
+  }));
+}
+
+test('a rate limit takes precedence over a concurrent retryable document failure', async () => fixture({}, async ({ directory, page }) => {
+  const account = accountContext(directory, config);
+  const adapter = createBrowserAdapter(page, config, { account });
+  const navigate = page.goto.bind(page);
+  await navigate(config.profileUrl);
+  await page.route('https://profile.test/rate-limit', route => route.fulfill({ status: 429, headers: { 'Retry-After': '600' } }));
+  await page.route('https://profile.test/unavailable', route => route.fulfill({ status: 503 }));
+  page.goto = async () => {
+    await page.evaluate(() => fetch('/rate-limit'));
+    return navigate('https://profile.test/unavailable');
+  };
+  const before = Date.now();
+  await assert.rejects(adapter.readName(), { code: 'access-restricted', retryable: false });
+  const { hold } = await readBatch(directory);
+  assert.equal(hold.reason, 'access-restricted');
+  assert.ok(hold.retryAt >= before + 600000);
+}));
+
+test('service unavailable with Retry-After holds both accounts', async () => fixture({}, async ({ directory, page }) => {
+  const account = accountContext(directory, config);
+  const adapter = createBrowserAdapter(page, config, { account });
+  await page.route(config.profileUrl, route => route.fulfill({ status: 503, headers: { 'Retry-After': '120' } }));
+  const start = Date.now();
+  await assert.rejects(adapter.readName(), { code: 'access-restricted', retryable: false });
+  const { hold } = await readBatch(directory);
+  assert.equal(hold.reason, 'access-restricted');
+  assert.ok(hold.retryAt >= start + 120000);
+}));
 
 test('real browser closes wrong same-URL dialog and completes only Basic details saves', async () => fixture({ initialHeadline: true }, async ({ directory, adapter, model }) => {
   assert.equal((await adapter.dryRun()).outcome, 'dry-run-passed');

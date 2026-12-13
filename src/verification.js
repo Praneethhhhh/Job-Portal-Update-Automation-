@@ -5,9 +5,11 @@ import { acquireControlLock, acquireLock, readJson, validate, writeJson } from '
 import { publicCycleStatus, runCycle } from './cycle.js';
 import { budgetStatus } from './budget.js';
 import { readHistory } from './history.js';
+import { readBindingFingerprint } from './accounts.js';
+import { readBatch } from './batch.js';
 
 const kinds = ['visibleDryRun', 'backgroundDryRun', 'supervisedCycle'];
-const selectors = ['edit', 'editor', 'heading', 'name', 'close', 'save', 'success', 'challenge', 'validationError'];
+const selectors = ['edit', 'editor', 'heading', 'name', 'close', 'save', 'success', 'challenge', 'validationError', 'identity'];
 
 // Activation may change between checks. Evidence is tied to the actual controls,
 // browser and timeout, and never contains selectors, URLs or profile values.
@@ -32,10 +34,11 @@ export async function readVerification(directory) {
   return report;
 }
 
-export function verificationStatus(report, config) {
+export function verificationStatus(report, config, fingerprint = null) {
   const id = configurationId(config);
   const checks = Object.fromEntries(kinds.map(kind => [kind,
     report.checks[kind]?.configurationId === id &&
+      (report.checks[kind].fingerprint ?? null) === fingerprint &&
       (kind !== 'supervisedCycle' || report.checks[kind].headless === (config.headless === true))
       ? report.checks[kind].status : 'not-verified'
   ]));
@@ -45,9 +48,14 @@ export function verificationStatus(report, config) {
 
 // Caller holds the shared lock. Only fixed fields reach disk; browser errors and
 // adapter return values may contain personal data and are never copied here.
-async function record(directory, config, kind, status) {
+export async function currentVerificationStatus(directory, config) {
+  return verificationStatus(await readVerification(directory), config, await readBindingFingerprint(directory));
+}
+
+async function record(directory, config, kind, status, fingerprint) {
   const report = await readVerification(directory);
   report.checks[kind] = { configurationId: configurationId(config), status, at: new Date().toISOString(),
+    ...(fingerprint ? { fingerprint } : {}),
     ...(kind === 'supervisedCycle' ? { headless: config.headless === true } : {}) };
   // Re-running an earlier step invalidates the later live-save result.
   const supervised = report.checks.supervisedCycle;
@@ -55,30 +63,38 @@ async function record(directory, config, kind, status) {
     delete report.checks.supervisedCycle;
   }
   await writeJson(path.join(directory, 'validation.json'), report);
-  return { check: kind, outcome: status, ...verificationStatus(report, config) };
+  return { check: kind, outcome: status, ...verificationStatus(report, config, fingerprint) };
 }
 
-export async function verifyDryRun({ directory, config, adapter, background = false, readConfig }) {
+export async function verifyDryRun({ directory, shared = directory, config, adapter, background = false, readConfig }) {
   validate(config, false, { readOnly: true });
   await fs.mkdir(directory, { recursive: true });
   const release = await acquireLock(directory);
   const kind = background ? 'backgroundDryRun' : 'visibleDryRun';
   try {
     await readVerification(directory);
+    if ((await readBatch(shared)).hold) return { check: kind, outcome: 'skipped', reason: 'shared-hold' };
+    const fingerprint = await readBindingFingerprint(directory);
     let status = 'failed';
     try {
       const result = await adapter.dryRun();
-      if (result?.outcome === 'dry-run-passed' && configurationId(await readConfig()) === configurationId(config)) status = 'passed';
-    } catch { /* Persist a redacted failure, including interrupted authentication. */ }
-    return await record(directory, config, kind, status);
+      if (result?.outcome === 'dry-run-passed' && configurationId(await readConfig()) === configurationId(config) && await readBindingFingerprint(directory) === fingerprint) status = 'passed';
+    } catch (error) {
+      if (['browser-busy', 'EEXIST', 'shared-hold'].includes(error.code)) {
+        return { check: kind, outcome: 'skipped', reason: error.code === 'shared-hold' ? error.code : 'browser-busy', ...await currentVerificationStatus(directory, config) };
+      }
+      // Persist a redacted failure, including interrupted authentication.
+    }
+    return await record(directory, config, kind, status, fingerprint);
   } finally {
     try { await adapter.close(); } finally { await release(); }
   }
 }
 
-export async function verifyCycle({ directory, config, adapter, readConfig }) {
-  validate(config, true);
-  const evidence = verificationStatus(await readVerification(directory), config);
+export async function verifyCycle({ directory, shared = directory, config, adapter, readConfig, allowOff = false }) {
+  validate(allowOff && config.enabled === false ? { ...config, enabled: true } : config, true);
+  const fingerprint = await readBindingFingerprint(directory);
+  const evidence = verificationStatus(await readVerification(directory), config, fingerprint);
   if (evidence[evidence.requiredDryRun] !== 'passed') {
     return { check: 'supervisedCycle', outcome: 'skipped', reason: 'complete-configured-dry-run-first' };
   }
@@ -87,12 +103,13 @@ export async function verifyCycle({ directory, config, adapter, readConfig }) {
   try {
     // Exactly one attempt. Validation never waits for or launches another retry;
     // a failed save leaves the normal durable recovery and budget intact.
-    result = await runCycle({ directory, adapter, minimumIntervalMinutes: config.minimumIntervalMinutes, closeAdapter: true,
-      lockReservation: () => acquireControlLock(directory),
-      authorize: async () => {
+    result = await runCycle({ directory, shared, adapter, minimumIntervalMinutes: config.minimumIntervalMinutes, closeAdapter: true,
+      lockReservation: () => acquireControlLock(shared),
+      authorize: async ({ reservation } = {}) => {
         const latest = await readConfig();
-        return latest.enabled === true && latest.permissionConfirmed === true && configurationId(latest) === configurationId(config) &&
-          (latest.headless === true) === (config.headless === true);
+        return latest.enabled === config.enabled && latest.permissionConfirmed === true && configurationId(latest) === configurationId(config) &&
+          (latest.headless === true) === (config.headless === true) &&
+          (!reservation || (await currentVerificationStatus(directory, latest))[evidence.requiredDryRun] === 'passed');
       }
     });
   } finally { await adapter.close(); }
@@ -103,23 +120,23 @@ export async function verifyCycle({ directory, config, adapter, readConfig }) {
     const completed = history.find(row => row.outcome === 'cycle-completed' && row.cycleId === result.cycleId &&
       history.some(start => start.outcome === 'attempt-started' && start.action === 'cycle' && start.attemptId === row.attemptId));
     const latest = await readConfig();
-    const unchanged = configurationId(latest) === configurationId(config) && (latest.headless === true) === (config.headless === true);
+    const unchanged = fingerprint === await readBindingFingerprint(directory) && configurationId(latest) === configurationId(config) && (latest.headless === true) === (config.headless === true);
     const status = result.outcome === 'restored' && completed && unchanged ? 'passed' :
       ['skipped', 'nothing-to-recover'].includes(result.outcome) ? 'skipped' : 'failed';
     // A cooldown skip does not erase a previous successful validation.
     if (status === 'skipped') return { check: 'supervisedCycle', ...result };
-    const recorded = await record(directory, config, 'supervisedCycle', status);
+    const recorded = await record(directory, config, 'supervisedCycle', status, fingerprint);
     return result.outcome === 'failed' ? { ...recorded, reason: result.reason } : recorded;
   } finally { await release(); }
 }
 
-export async function checkSetup({ root, directory }) {
+export async function checkSetup({ root, directory, readConfig = () => readJson(path.join(root, 'config.local.json')) }) {
   const checks = [];
   const add = (check, passed, next) => checks.push({ check, status: passed ? 'passed' : 'needs-attention', ...(!passed ? { next } : {}) });
   add('node-version', Number(process.versions.node.split('.')[0]) >= 22, 'Install Node.js 22 or newer.');
   let config;
   try {
-    config = await readJson(path.join(root, 'config.local.json'));
+    config = await readConfig();
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid configuration');
   }
   catch { config = null; add('configuration', false, 'Copy config.example.json to config.local.json and configure it.'); }
@@ -127,7 +144,7 @@ export async function checkSetup({ root, directory }) {
     try { validate(config); add('configuration', true); }
     catch { add('configuration', false, 'Check the profile URL, browser, interval, timeout and all eight selectors.'); }
     add('site-permission', config.permissionConfirmed === true, 'Confirm site permission manually before setting permissionConfirmed to true.');
-    add('activation', config.enabled === true, 'Keep Off until ready for a supervised save; set enabled to true for that check.');
+    add('activation', config.enabled === true, 'Scheduling is Off. A supervised check can run while scheduling stays Off.');
     try { await fs.access(path.join(directory, 'browser', config.browserChannel ?? 'msedge')); add('browser-session-directory', true); }
     catch { add('browser-session-directory', false, 'Run npm run login. A session directory alone does not prove authentication.'); }
   }
@@ -143,8 +160,8 @@ export async function checkSetup({ root, directory }) {
   try { await fs.access(path.join(directory, 'run.lock')); add('run-lock', false, 'Wait for the active command. Only remove a stale lock after checking its PID.'); }
   catch (error) { add('run-lock', error.code === 'ENOENT', 'Check access to the local run lock.'); }
   let verification = { liveChecksPassed: false };
-  try { if (config) verification = verificationStatus(await readVerification(directory), config); }
+  try { if (config) verification = await currentVerificationStatus(directory, config); }
   catch { localStateValid = false; add('validation-evidence', false, 'Inspect .local/validation.json; malformed evidence cannot establish readiness.'); }
   return { outcome: 'setup-report', checks, verification, localStateValid, scheduler: 'not-checked',
-    next: 'Run npm run verify, then npm run verify -- --background. After manual permission confirmation and activation, npm run verify-save performs real edits.' };
+    next: 'Run verify in the configured browser mode. After confirming site permission, verify-save performs one real save-and-restore while scheduling can stay Off.' };
 }

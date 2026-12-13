@@ -6,12 +6,14 @@ import { acquireControlLock, acquireLock, readJson, writeJson, validate } from '
 import { configurationId } from './verification.js';
 import { runCycle } from './cycle.js';
 import { validateTestSession } from './test-session.js';
+import { requirePrimaryOnly } from './accounts.js';
 
 export async function runMinuteTest({ root, directory, createAdapter, pause = pauseFor, now = Date.now, stopped = () => false, onProgress = () => {} }) {
   await fs.mkdir(directory, { recursive: true });
   const file = path.join(directory, 'minute-test.json');
   const configFile = path.join(root, 'config.local.json');
   const config = await readJson(configFile);
+  requirePrimaryOnly(config);
   validate({ ...config, enabled: true }, true);
   if (config.enabled !== false) throw new Error('Keep the unattended workflow Off during a bounded test');
   let session;
@@ -39,6 +41,7 @@ export async function runMinuteTest({ root, directory, createAdapter, pause = pa
         minuteTestSessionId: session.id, now: now(), closeAdapter: true, lockReservation: () => acquireControlLock(directory),
         authorize: async () => {
           const current = await readJson(configFile);
+          requirePrimaryOnly(current);
           return !stopped() && current.enabled === false && current.permissionConfirmed === true && configurationId(current) === configurationId(config);
         }
       });

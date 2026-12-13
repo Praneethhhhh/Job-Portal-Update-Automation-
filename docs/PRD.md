@@ -1,5 +1,20 @@
 # Product requirements
 
+## V2 requirements
+
+**Status: approved for engineering handoff.** The requirements in this section govern V2. The remaining sections capture the original product scope and v1 milestones.
+
+| ID | Requirement | Acceptance |
+| --- | --- | --- |
+| V2-01 | Run the same verified two-save update for the owner and one optional sister account on the owner's Windows laptop. | One shared scheduled batch considers both accounts. The owner normally runs first, and at most one scheduler-controlled browser is open at a time. |
+| V2-02 | Give each account its own persistent login, identity binding, settings, validation, history, attempt budget, and recovery journal. | First-time and renewed login are manual. A wrong, missing, ambiguous, or duplicate identity prevents writes for the affected slot. No passwords, OTPs, raw identifiers, or profile names appear in logs or dashboard data. |
+| V2-03 | Continue the healthy account after an account-specific failure. | A login problem, validation problem, corrupted account record, or conflict in either slot leaves the other eligible. The app reports partial success and preserves both histories. Site access restrictions, rate limiting, or unconfirmed browser cleanup prevent new launches across the worker. |
+| V2-04 | Keep one automatic schedule and one dashboard On/Off switch. | The dashboard shows one next scheduled time and separate account results, recovery, and history. Off prevents new reservations and lets a reserved attempt finish safely. |
+| V2-05 | Preserve existing use and support a reversible rollout. | The second slot defaults to disabled. Existing primary session, configuration, cooldown, validation, history, and recovery are retained. Returning to primary-only operation preserves both histories. |
+| V2-06 | Require evidence before unattended dual-account operation. | Both owners authorize use on this computer. Confirm site permission for the workflow, bind both sessions, pass the supervised checks for each account, and verify the first shared Windows run. |
+
+Use the existing local Windows deployment, browser workflow, and loopback dashboard. V2 is scoped to two configured slots and includes no remote login service, cloud synchronization, or second Windows worker. The [architecture](ARCHITECTURE.md), [interfaces](INTERFACES-AND-DATA.md), and [release checklist](VALIDATION.md) carry the implementation and acceptance details.
+
 ## Problem and objective
 
 The user wants an hourly two-save cycle during roughly ten hours of daily laptop use: open Basic details, append one full stop to the current Name, save, reopen Basic details, restore the exact original Name, and save again. The proposed benefit to recruiter views is an unverified hypothesis, not a product guarantee. Phase 2 implements the coordinator, browser adapter, strict retry budget and history with local tests; live validation remains Phase 3.

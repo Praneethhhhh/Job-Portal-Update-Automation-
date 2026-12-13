@@ -1,9 +1,42 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
+let ownProcessIdentity;
+
+export function windowsPowerShellPath() {
+  return path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+async function windowsProcessIdentity(pid) {
+  try {
+    const { stdout } = await execute(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-Command',
+      `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString()`],
+      { windowsHide: true, timeout: 4000, maxBuffer: 1024 });
+    const identity = stdout.trim();
+    return /^\d{1,19}$/.test(identity) ? identity : undefined;
+  } catch { return undefined; }
+}
+
+async function lockOwnerExited(owner) {
+  try { process.kill(owner.pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  if (process.platform !== 'win32' || owner.pid === process.pid ||
+      typeof owner.processIdentity !== 'string' || !/^\d{1,19}$/.test(owner.processIdentity)) return false;
+  const current = await windowsProcessIdentity(owner.pid);
+  return current !== undefined && current !== owner.processIdentity;
+}
+
+export function validScheduleTarget(minutes) {
+  return Number.isInteger(minutes) && minutes >= 5 && minutes <= 120;
+}
 
 export function validate(config, saving = false, { readOnly = false, discoverSuccess = false } = {}) {
+  if (config.scheduleTargetMinutes !== undefined && !validScheduleTarget(config.scheduleTargetMinutes)) throw new Error('Schedule target must be 5–120 minutes');
   const url = new URL(config.profileUrl);
   if (url.protocol !== 'https:' || url.hostname !== 'www.naukri.com') throw new Error('Only https://www.naukri.com profiles are supported');
   if (!Number.isFinite(config.minimumIntervalMinutes) || config.minimumIntervalMinutes < 60) throw new Error('Minimum interval must be at least 60 minutes');
@@ -50,10 +83,12 @@ export async function acquireControlLock(directory) {
 
 export async function acquireLock(directory) {
   const file = path.join(directory, 'run.lock');
+  if (process.platform === 'win32') ownProcessIdentity ??= windowsProcessIdentity(process.pid);
+  const processIdentity = await ownProcessIdentity;
   const publish = async () => {
     const temporary = path.join(directory, `run.lock.${randomUUID()}.tmp`);
     try {
-      await fs.writeFile(temporary, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
+      await fs.writeFile(temporary, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), processIdentity }),
         { flag: 'wx', mode: 0o600, flush: true });
       // Publish complete ownership atomically and refuse to replace a lock.
       await fs.link(temporary, file);
@@ -66,11 +101,18 @@ export async function acquireLock(directory) {
     if (error.code !== 'EEXIST') throw error;
     // Serialize stale-lock removal with an OS-owned guard that dies with the
     // process. Ordinary acquisitions still use exclusive file creation.
+    const canonicalDirectory = await fs.realpath(directory);
     const guard = net.createServer(socket => socket.destroy());
     try {
       await new Promise((resolve, reject) => {
         guard.once('error', reject);
-        guard.listen({ host: '127.0.0.1', port: 49381, exclusive: true }, resolve);
+        if (process.platform === 'win32') {
+          const lockPath = canonicalDirectory.toLowerCase();
+          const key = createHash('sha256').update(lockPath).digest('hex');
+          guard.listen({ path: `\\\\.\\pipe\\naukri-scheduler-lock-${key}`, exclusive: true }, resolve);
+        } else {
+          guard.listen({ host: '127.0.0.1', port: 49381, exclusive: true }, resolve);
+        }
       });
     } catch (guardError) {
       if (guardError.code === 'EADDRINUSE') throw error;
@@ -82,13 +124,8 @@ export async function acquireLock(directory) {
       catch (readError) { if (readError.code !== 'ENOENT') throw error; }
       if (owner !== undefined) {
         if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0) throw error;
-        try { process.kill(owner.pid, 0); }
-        catch (probe) {
-          if (probe.code !== 'ESRCH') throw error;
-          await fs.unlink(file);
-          owner = null;
-        }
-        if (owner !== null) throw error;
+        if (!await lockOwnerExited(owner)) throw error;
+        await fs.unlink(file);
       }
       await publish();
     } finally { await new Promise(resolve => guard.close(resolve)); }

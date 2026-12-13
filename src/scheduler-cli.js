@@ -3,9 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { lazyBrowserAdapter } from './browser.js';
 import { runScheduledTick, acquireRunnerLock } from './scheduler.js';
 import { windowsTaskStatus } from './operation.js';
+import { workerStatusWriter } from './worker-status.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = path.join(root, '.local');
+const reportTick = workerStatusWriter(directory);
 let stopping = false, timer, wake;
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { stopping = true; clearTimeout(timer); wake?.(); });
 let release;
@@ -27,11 +29,15 @@ try {
     try {
       const result = available ? await runScheduledTick({ root, directory,
         canRun: async () => !stopping && (!managed || (await windowsTaskStatus(root)).state === 'enabled'),
-        createAdapter: config => lazyBrowserAdapter(
-          path.join(directory, 'browser', config.browserChannel ?? 'msedge'), config, { minimize: managed && process.platform === 'win32' }
-        ) }) : { outcome: 'skipped' };
+        createAdapter: (config, account) => lazyBrowserAdapter(directory, config, { account })
+      }) : { outcome: 'skipped', reason: 'task-unavailable' };
+      await reportTick(result).catch(() => {});
       if (result.outcome !== 'skipped') console.log(JSON.stringify(result));
-    } catch { console.error(JSON.stringify({ outcome: 'failed', reason: 'Scheduler tick could not complete; inspect local setup.' })); }
+      if (result.reason === 'browser-close-unconfirmed') break;
+    } catch {
+      await reportTick({ outcome: 'skipped', reason: 'tick-failed' }).catch(() => {});
+      console.error(JSON.stringify({ outcome: 'failed', reason: 'Scheduler tick could not complete; inspect local setup.' }));
+    }
     // Short wall-clock polling naturally resumes with one eligibility check;
     // no list of missed hours or in-memory attempt count is replayed.
     if (!stopping) await new Promise(resolve => { wake = resolve; timer = setTimeout(resolve, 15000); });

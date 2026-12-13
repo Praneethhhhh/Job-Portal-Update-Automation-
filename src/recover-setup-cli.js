@@ -5,14 +5,16 @@ import { configurationId } from './verification.js';
 import { runCycle } from './cycle.js';
 import { budgetStatus } from './budget.js';
 import { lazyBrowserAdapter } from './browser.js';
+import { requirePrimaryOnly } from './accounts.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = path.join(root, '.local');
 const file = path.join(root, 'config.local.json');
 let adapter;
 try {
-  if (process.argv[2] !== '--confirmed') throw new Error('Confirmation required');
+  if (process.argv.slice(2).join(' ') !== '--confirmed') throw new Error('Confirmation required');
   const initial = await readJson(file);
+  requirePrimaryOnly(initial);
   if (initial.permissionConfirmed !== true) throw new Error('Confirmation required');
   const budget = budgetStatus(await readJson(path.join(directory, 'budget.json'), null));
   if (budget.budgetState === 'retry-wait') {
@@ -21,11 +23,13 @@ try {
     await new Promise(resolve => setTimeout(resolve, delay));
   }
   const config = await readJson(file);
-  adapter = lazyBrowserAdapter(path.join(directory, 'browser', config.browserChannel ?? 'msedge'), { ...config, headless: false }, { discoverSuccess: true });
+  requirePrimaryOnly(config);
+  adapter = lazyBrowserAdapter(directory, { ...config, headless: false }, { discoverSuccess: true });
   const result = await runCycle({ directory, adapter, recoverOnly: true, minimumIntervalMinutes: config.minimumIntervalMinutes, closeAdapter: true,
     lockReservation: () => acquireControlLock(directory),
     authorize: async () => {
       const latest = await readJson(file);
+      requirePrimaryOnly(latest);
       return latest.enabled === initial.enabled && latest.permissionConfirmed === true && configurationId(latest) === configurationId(config);
     }
   });

@@ -1,5 +1,15 @@
 # Minimal dashboard and scheduling requirements
 
+## V2 shared scheduling and dashboard
+
+These are the V2 requirements. The remaining sections describe the earlier dashboard and scheduler milestones.
+
+- **Cadence.** Use the existing worker, 15-second polling, Windows triggers, and watchdog. Persist one next scheduled time by drawing an interval in the existing 25–35 minute range when opening a batch. Snapshot the enabled slots at batch open and give each at most one initial attempt or recovery action plus its one eligible retry. Check current inclusion and activation before each reservation. A second account enabled mid-batch first participates in the next batch. Preserve any active v1 cooldown when initializing the shared cadence.
+- **Order.** Finish the primary account's turn before starting the sister account's turn. Each account restores any eligible pending change before starting a fresh update. A retry belongs to the same turn and never creates another recurring schedule. Wait at least 60 seconds after an attempt finishes before the next attempt starts, including when switching accounts. A completed shared batch has one timestamp, while each account keeps its own actual update time.
+- **Restart and wake.** Resume unfinished work in the open batch while its window is current. Reconcile any interrupted reservation through that account's budget and journal. If the window elapsed while the worker was down, expire unstarted work and consider each account in one current batch. Consume each eligible sign-in or wake marker once across the worker, after any active reservation finishes. Keep the existing cooldown and safety checks when a marker makes the next batch eligible. The watchdog serves only to start the worker.
+- **Controls.** Provide one global On/Off switch. Allow primary-only operation while the sister slot is disabled. Require valid binding and fresh validation for both slots when enabling dual-account operation. A later account-specific block remains visible on that account while the other continues. Preserve both histories and the shared cadence when toggling.
+- **Display.** Show one next scheduled batch time, the Windows worker state, and any shared hold. Show each account's readiness, latest outcome, attempt count and retry availability, pending restoration, completed and failed totals, and paginated activity. Distinguish a skipped account from a failed attempt. Return account status independently so invalid local state in one slot leaves the other visible.
+
 ## Scope and implementation timing
 
 Outcome recording and redacted status are implemented in Phase 2. The Phase 4 local dashboard and independent Windows worker are now implemented, with local HTTP/browser/control tests. Task XML has been checked in preview mode; actual installation, Windows lifecycle checks and the ten-hour pilot remain pending. See [operation](OPERATION.md).

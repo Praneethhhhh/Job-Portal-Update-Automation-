@@ -1,15 +1,25 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomInt } from 'node:crypto';
-import { acquireLock, readJson, validate } from './core.js';
+import { acquireLock, readJson, validate, validScheduleTarget } from './core.js';
 import { runCycle } from './cycle.js';
 import { configurationId } from './verification.js';
 import { automationReadiness } from './operation.js';
+import { readBatch } from './batch.js';
+import { runBatchTick } from './batch-worker.js';
 
-export async function runScheduledTick({ root, directory, createAdapter, now = Date.now(), canRun = async () => true }) {
+export async function runScheduledTick({ root, directory, createAdapter, now = Date.now(), canRun = async () => true,
+  intervalMs }) {
   const configFile = path.join(root, 'config.local.json');
   const config = await readJson(configFile, {});
   if (config.enabled !== true) return { outcome: 'skipped', reason: 'workflow-off' };
+  const target = config.scheduleTargetMinutes ?? 30;
+  if (!validScheduleTarget(target)) return { outcome: 'skipped', reason: 'invalid-schedule-target' };
+  intervalMs ??= () => randomInt(Math.max(5, target - 5) * 60, (target + 5) * 60 + 1) * 1000;
+  const shared = await readBatch(directory);
+  if (config.accounts?.sister?.enabled === true || shared.window || shared.hold) {
+    return runBatchTick({ directory, config, readConfig: () => readJson(configFile), createAdapter, now, canRun, intervalMs });
+  }
   const ready = await automationReadiness(directory, config);
   if (!ready.ready) return { outcome: 'skipped', reason: 'validation-required' };
   validate(config, true);
@@ -22,12 +32,13 @@ export async function runScheduledTick({ root, directory, createAdapter, now = D
     const control = path.join(directory, 'control');
     await fs.mkdir(control, { recursive: true });
     return await runCycle({ directory, adapter, now, sessionStartedAt: sessionStartedAt <= now ? sessionStartedAt : undefined, minimumIntervalMinutes: config.minimumIntervalMinutes, closeAdapter: true,
-      scheduledIntervalMs: randomInt(25 * 60, 35 * 60 + 1) * 1000,
+      scheduledIntervalMs: intervalMs(),
       lockReservation: () => acquireLock(control),
       authorize: async ({ reservation } = {}) => {
         if (reservation && !(await canRun())) return false;
         const latest = await readJson(configFile);
-        return latest.enabled === true && configurationId(latest) === ready.configurationId &&
+        return latest.enabled === true && latest.accounts?.sister?.enabled !== true &&
+          configurationId(latest) === ready.configurationId &&
           (latest.headless === true) === (config.headless === true) &&
           (await automationReadiness(directory, latest)).ready;
       }

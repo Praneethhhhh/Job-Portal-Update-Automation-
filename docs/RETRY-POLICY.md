@@ -1,5 +1,19 @@
 # Strict hourly retry policy
 
+## V2 account budgets and shared holds
+
+This section specifies V2. The policy below records the original hourly and manual workflow. The current 25–35 minute scheduled cadence is documented in [dashboard and scheduling](DASHBOARD-AND-SCHEDULING.md).
+
+| Condition | Effect in V2 |
+| --- | --- |
+| Transient first failure | Persist the failure and make one retry eligible at least 60 seconds after failure. Allow the other account's eligible work during the delay. Use that account's existing budget and journal to decide between recovery and a fresh attempt. |
+| Second failure or expired retry window | Preserve the journal and close that account's attempts for the current window. Reconsider pending restoration at the next eligible shared batch. |
+| Login, OTP, or CAPTCHA required, wrong identity, conflicting edit, failed validation, or invalid account state | Put that account in manual attention. The other account remains eligible. A fresh timer or wake signal cannot clear the underlying condition. |
+| Site access restriction, rate limit, or HTTP 503 with Retry-After | Persist a shared hold and stop new attempts on both slots. Honor a supplied `Retry-After`. Require an explicit operator resume after the restriction clears. Preserve the current histories, budget, and recovery. |
+| Browser closure unconfirmed | Hold both slots until the operator confirms the browser has exited. Retain reservations and journals for reconciliation. |
+
+A manual save, recovery, or supervised live check uses the selected account's existing budget and cannot bypass an active hold or pending recovery. Preserve the 60-minute minimum for ordinary manual windows, the scheduled interval for scheduled windows, and the existing post-test guard. A skipped slot due to setup, a lock, or elapsed eligibility does not consume an attempt. Interrupted reservations retain their slot and use the persisted failure time or the detection time if the failure time is unknown.
+
 ## Authority and implementation status
 
 This requirement takes precedence over earlier no-retry language and recovery exemptions. The persisted budget, bounded CLI retry and local tests are now implemented in Phase 2. Live compatibility and unattended scheduling remain unverified; scheduling stays inactive until Phases 3–4.

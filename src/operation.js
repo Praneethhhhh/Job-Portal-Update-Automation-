@@ -2,12 +2,13 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readJson, validate } from './core.js';
-import { configurationId, readVerification, verificationStatus } from './verification.js';
+import { readJson, validate, windowsPowerShellPath } from './core.js';
+import { configurationId, currentVerificationStatus } from './verification.js';
 import { publicCycleStatus } from './cycle.js';
 import { budgetStatus } from './budget.js';
 import { readHistory, summarizeHistory } from './history.js';
 import { validateTestSession } from './test-session.js';
+import { accountContext, dualBindingsReady } from './accounts.js';
 
 const execute = promisify(execFile);
 export async function windowsTaskStatus(root) {
@@ -17,29 +18,67 @@ export async function windowsTaskStatus(root) {
       $ErrorActionPreference = 'Stop'
       $service = New-Object -ComObject 'Schedule.Service'
       $service.Connect()
-      $task = $service.GetFolder('\\').GetTasks(0) | Where-Object Name -eq 'NaukriProfileScheduler' | Select-Object -First 1
+      $tasks = $service.GetFolder('\\').GetTasks(0)
+      $task = $tasks | Where-Object Name -eq 'NaukriProfileScheduler' | Select-Object -First 1
+      $marker = $tasks | Where-Object Name -eq 'NaukriProfileScheduler-Session' | Select-Object -First 1
       if (!$task) { @{ state = 'not-installed' } | ConvertTo-Json -Compress }
       else {
         $state = if ($task.Enabled) { 'enabled' } else { 'paused' }
-        @{ state = $state; running = ($task.State -eq 4); workspace = $task.Definition.Actions.Item(1).WorkingDirectory } | ConvertTo-Json -Compress
+        $workspace = $task.Definition.Actions.Item(1).WorkingDirectory
+        function Resolve-TaskSid([string]$identity) {
+          if (!$identity) { return '' }
+          if ($identity.StartsWith('S-1-')) { return $identity }
+          return ([System.Security.Principal.NTAccount]::new($identity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $wakeSubscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>"
+        $markerArgs = '//B //NoLogo "' + (Join-Path $workspace 'scripts\\run-scheduler-hidden.vbs') +
+          '" "' + (Join-Path $workspace '.local\\scheduled-runtime\\node.exe') +
+          '" "' + (Join-Path $workspace 'src\\windows-session-cli.js') + '"'
+        $markerState = if (!$marker) { 'missing' } elseif (!$marker.Enabled) { 'disabled' }
+          elseif ($marker.Definition.Actions.Count -ne 1 -or
+            $marker.Definition.Actions.Item(1).WorkingDirectory -ne $workspace -or
+            $marker.Definition.Actions.Item(1).Path -ne (Join-Path $env:SystemRoot 'System32\\wscript.exe') -or
+            $marker.Definition.Actions.Item(1).Arguments -ne $markerArgs -or
+            (Resolve-TaskSid $marker.Definition.Principal.UserId) -ne $owner -or
+            [int]$marker.Definition.Principal.LogonType -ne 3 -or
+            [int]$marker.Definition.Principal.RunLevel -ne 0 -or
+            @($marker.Definition.Triggers | Where-Object { $_.Type -eq 0 -and $_.Subscription -cne $wakeSubscription }).Count -gt 0 -or
+            @($marker.Definition.Triggers | Where-Object { $_.Type -eq 9 -and (Resolve-TaskSid $_.UserId) -ne $owner }).Count -gt 0 -or
+            ((@($marker.Definition.Triggers | Where-Object Enabled | ForEach-Object { [int]$_.Type } | Sort-Object) -join ',') -ne '0,9')) { 'invalid' }
+          else { 'enabled' }
+        @{ state = $state; marker = $markerState; running = ($task.State -eq 4); workspace = $task.Definition.Actions.Item(1).WorkingDirectory } | ConvertTo-Json -Compress
       }
     `;
-    const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query],
+    const { stdout } = await execute(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-Command', query],
       { windowsHide: true, timeout: 8000, maxBuffer: 8192 });
     const result = JSON.parse(stdout.trim());
     if (!['enabled', 'paused', 'not-installed', 'unknown'].includes(result.state)) throw new Error();
     if (result.workspace && path.resolve(result.workspace).toLowerCase() !== path.resolve(root).toLowerCase()) return { state: 'unknown' };
-    return { state: result.state, running: result.running === true };
+    return { state: result.state, running: result.running === true, marker: result.marker };
   } catch { return { state: 'unknown' }; }
 }
 
 export async function automationReadiness(directory, config) {
   try { validate(config); } catch { return { ready: false, reason: 'Complete local configuration first.' }; }
   if (config.permissionConfirmed !== true) return { ready: false, reason: 'Confirm site permission before enabling automation.' };
-  if (!verificationStatus(await readVerification(directory), config).liveChecksPassed) {
+  if (!(await currentVerificationStatus(directory, config)).liveChecksPassed) {
     return { ready: false, reason: 'Complete supervised validation in the configured browser mode.' };
   }
   return { ready: true, configurationId: configurationId(config) };
+}
+
+export async function activationReadiness(directory, config) {
+  const primary = await automationReadiness(directory, config);
+  if (!primary.ready || config.accounts?.sister?.enabled !== true) return primary;
+  const sister = accountContext(directory, config, 'sister');
+  if (typeof config.selectors?.identity !== 'string' || !config.selectors.identity.trim() ||
+      typeof sister.config.selectors?.identity !== 'string' || !sister.config.selectors.identity.trim() ||
+      !await dualBindingsReady(directory)) {
+    return { ready: false, reason: 'Bind distinct identities for both accounts before enabling.' };
+  }
+  const readiness = await automationReadiness(sister.directory, sister.config);
+  return readiness.ready ? primary : { ready: false, reason: 'Complete sister account validation before enabling.' };
 }
 
 const outcomes = { 'attempt-started': 'Attempt started', 'cycle-completed': 'Update completed', 'cycle-failed': 'Update failed', 'recovery-failed': 'Recovery failed', 'recovery-restored': 'Original name restored' };
@@ -62,8 +101,8 @@ export function activityDisplay(row) {
   };
 }
 
-export async function operationStatus({ root, directory, now = Date.now(), taskStatus = windowsTaskStatus, historySummary }) {
-  const config = await readJson(path.join(root, 'config.local.json'), {});
+export async function operationStatus({ root, directory, now = Date.now(), taskStatus = windowsTaskStatus, historySummary, config: selectedConfig }) {
+  const config = selectedConfig ?? await readJson(path.join(root, 'config.local.json'), {});
   let readiness;
   try { readiness = await automationReadiness(directory, config); }
   catch { readiness = { ready: false, reason: 'Validation evidence is unreadable. Inspect local setup.' }; }
@@ -75,7 +114,7 @@ export async function operationStatus({ root, directory, now = Date.now(), taskS
   }
   const account = { sessionSaved, browser: channel === 'chrome' ? 'Chrome' : 'Edge' };
   let setup;
-  try { setup = verificationStatus(await readVerification(directory), config); } catch { setup = { liveChecksPassed: false }; }
+  try { setup = await currentVerificationStatus(directory, config); } catch { setup = { liveChecksPassed: false }; }
   try {
     const state = await readJson(path.join(directory, 'state.json'), {});
     const pending = publicCycleStatus(await readJson(path.join(directory, 'pending-cycle.json'), null));

@@ -22,21 +22,39 @@
         <div class="activation"><span id="activation-label">Off</span><button id="activation" role="switch" aria-checked="false" aria-label="Enable profile workflow" disabled><span></span></button></div>
         <p class="control-foot">You can close this page after changing the control. Turning Off blocks new attempts; a reserved cycle may finish restoring your original name.</p>
       </section>
+      <section id="shared-hold" class="notice recovery" hidden>
+        <strong>Both accounts are paused</strong><p id="hold-details"></p>
+        <button id="resume" class="refresh" type="button">Resume after checking</button>
+      </section>
+      <section id="account-overview" class="metrics account-overview" aria-label="Both accounts" hidden></section>
+      <section class="schedule-card" aria-labelledby="schedule-title">
+        <div><h2 id="schedule-title">Update interval</h2><p id="schedule-range" aria-live="polite">25–35 minutes. Applies to the next window.</p></div>
+        <div class="schedule-input">
+          <label for="schedule-minutes">Target in minutes</label>
+          <input id="schedule-minutes" type="number" min="5" max="120" step="1" value="30" required>
+          <button id="save-schedule" class="refresh" type="button" disabled>Save timer</button>
+        </div>
+      </section>
+      <div id="account-picker" class="section-heading" hidden>
+        <label for="account-select">Account details</label>
+        <select id="account-select"><option value="primary">Primary</option><option value="sister">Sister</option></select>
+        <span id="account-batch-state"></span>
+      </div>
       <section class="details setup-status" aria-label="Account setup">
         <div><div class="metric-label">Account connection</div><strong id="account-session">Checking…</strong><p>Your saved login stays on this computer. Sessions may expire.</p></div>
         <div><div class="metric-label">Page check</div><strong id="page-checks">Checking…</strong><p>Read-only check for the browser mode selected in setup.</p></div>
         <div><div class="metric-label">Supervised live test</div><strong id="live-check">Checking…</strong><p>Temporary change and exact restoration.</p></div>
       </section>
       <div id="recovery" class="notice recovery" hidden><strong>Restoration needs attention</strong><p>A pending cycle must be reconciled before a new update. Recovery uses the same two-attempt budget.</p></div>
-      <section class="metrics" aria-label="Update totals">
+      <section id="selected-totals" class="metrics" aria-label="Update totals">
         <article class="metric"><div class="metric-label">Completed today</div><div class="metric-value" id="completed-today">—</div><p><span id="completed-total">—</span> completed all time</p></article>
         <article class="metric"><div class="metric-label">Failed attempts today</div><div class="metric-value" id="failed-today">—</div><p><span id="failed-total">—</span> failed all time</p></article>
         <article class="metric"><div class="metric-label">Current window</div><div class="metric-value budget-value" id="attempts">—<small> / 2 attempts</small></div><p id="budget-state">Waiting for status</p></article>
       </section>
       <section class="details" aria-label="Schedule details">
         <div><div class="metric-label">Windows scheduler</div><strong id="scheduler">Checking…</strong><p id="scheduler-note">Read directly from Windows.</p></div>
-        <div><div class="metric-label">Next eligible attempt</div><strong id="next-eligible">—</strong><p>Estimate only. Sleep, network and login may delay execution.</p></div>
-        <div><div class="metric-label">Last completed update</div><strong id="last-completed">—</strong><p>A verified temporary change and restoration count as one update, even across attempts.</p></div>
+        <div><div class="metric-label" id="next-label">Next eligible attempt</div><strong id="next-eligible">—</strong><p>Estimate only. Sleep, network and login may delay execution.</p></div>
+        <div><div class="metric-label" id="last-completed-label">Last completed update</div><strong id="last-completed">—</strong><p id="last-completed-note">A verified temporary change and restoration count as one update, even across attempts.</p></div>
       </section>
       <section class="activity-card" aria-labelledby="activity-title">
         <div class="section-heading"><h2 id="activity-title">Recent activity</h2><button class="refresh" id="refresh">Refresh</button></div>

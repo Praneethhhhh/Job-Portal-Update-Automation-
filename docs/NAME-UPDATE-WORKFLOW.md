@@ -1,5 +1,16 @@
 # Revised Basic details workflow
 
+## V2 account identity and save sequence
+
+Keep the same two-save workflow and existing editor guards for each account. The sections below record how that workflow and recovery journal were introduced in v1.
+
+1. Resolve the account slot and acquire browser ownership. Read the selected account's journal and budget, then durably reserve its attempt before browser interaction. Open only that slot's saved session. Verify a stable identifier from the authenticated Naukri UI against the slot's private binding before opening Basic details. The editable Name and shared profile URL cannot serve as account identifiers.
+2. Read the persisted Name through the verified editor. Follow the existing journal phases for a fresh update. Persist submit intent before each Save and preserve the existing post-save confirmation and pacing. Recheck the bound identity immediately before each Save and before accepting persisted verification.
+3. If recovery is pending, reconcile only the selected account. Restore the recorded original Name when the known temporary value is present. If the original value is already present, finalize from durable evidence. If the value conflicts or identity cannot be established, preserve the journal and stop that account. A reconnect cannot move a pending journal to a different identity.
+4. Count a completed update once after verified temporary persistence and exact restoration. A recovery action remains visible in history. Release browser ownership only after the session is closed or new launches are blocked pending cleanup.
+
+A freshly linked session needs its own read-only and supervised save evidence. Both accounts may use equivalent editor selectors, but those selectors do not establish the active account's identity. See [supervised validation](SUPERVISED-VALIDATION.md).
+
 ## Status and precedence
 
 Requested revision based on the user's two screenshots and navigation links. This document supersedes unchanged-save requirements in the original architecture and interfaces wherever they conflict. Phase 2 now implements the workflow and strict shared retry budget with local mock browser tests. Live Naukri selectors and behavior are unverified. Scheduling remains inactive.

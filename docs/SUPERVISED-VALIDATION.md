@@ -1,5 +1,19 @@
 # Phase 3: supervised validation
 
+Validation for a bound slot is tied to that account identity. After upgrading from validation records that lack an account identity, or after deliberately binding a replacement account, repeat the configured-mode dry run and supervised save before enabling the slot. Resolve pending recovery against the original account before changing the binding. If a bound account has an older pending journal without an identity fingerprint, confirm and restore the original name manually before resuming.
+
+## V2 supervised onboarding and reconnect
+
+Use the commands below for V2 onboarding. The numbered guide farther down documents v1.
+
+1. Turn shared scheduling Off for first-time dual-account setup. Verify that any reserved attempt has finished. Keep the primary login in its existing browser directory. Set `accounts.sister.enabled` to `true` to make the slot available to the commands below while the global switch stays Off. Inspect both slots for pending recovery, then have your sister open `npm run login -- --account sister` on the scheduled laptop and complete sign-in herself.
+2. Use read-only inspection to confirm a stable, authenticated account identifier that distinguishes the two accounts. During a targeted login, have each owner confirm the account displayed in the browser before saving that slot's first private binding. Verify that a missing, duplicate, or mismatched identity causes the targeted check to fail. If the live UI does not expose a suitable identifier, leave dual-account mode disabled and record the blocker for review.
+
+   Set `selectors.identity` in the selected slot's local settings to one visible element whose text is the stable identifier. It must remain readable on the profile page while Basic details is open. Use `npm run login -- --account primary --bind-identity` or the same command with `sister`. Resume the inspector after confirming the account. The binding stores a fingerprint locally and refuses to overwrite a different binding or reuse the other slot's identity.
+3. Run `npm run check-setup -- --account primary` and `npm run check-setup -- --account sister`. Run the read-only `verify` command for each slot using its configured browser mode, including `--background` only for a configured headless mode. Confirm exact editor, expected account, and scope. Confirm site permission for the two-save workflow before either supervised write.
+4. Run `npm run verify-save -- --account primary` and `npm run verify-save -- --account sister` separately while shared scheduling remains Off. Each is an explicit supervised attempt. Verify exact restoration, unchanged other fields, and a successful per-account validation result. A cooldown or a pending journal must be resolved under the existing policy before validating a fresh cycle.
+5. For reconnect, target the affected slot with `login` and sign in as its bound owner. Recheck the identity and run the appropriate read-only verification before clearing that account's login hold. Browser mode, selector, or binding changes require fresh validation before unattended operation. Resolve pending recovery under the original verified identity before any deliberate rebind. Use [operation](OPERATION.md) for cutover and rollback.
+
 The validation commands are implemented. Actual Naukri login, selectors, permission and live behavior still require the account owner. Scheduling remains inactive until those checks and Phase 4 are complete.
 
 ## 1. Inspect setup without opening a browser

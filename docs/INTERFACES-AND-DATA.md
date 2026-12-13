@@ -1,5 +1,19 @@
 # Interfaces and data (Phase 2)
 
+## V2 interface and storage requirements
+
+The interface below is the V2 engineering contract. The remaining sections document v1 data and earlier implementation phases.
+
+| Surface | V2 contract |
+| --- | --- |
+| Config | Keep global activation and existing top-level primary settings. Add an optional `accounts.sister` block for inclusion, label, browser mode/channel, selectors, and account-specific permission/validation inputs. Missing or disabled sister configuration means primary-only operation. Keep identity fingerprints in private local records. |
+| Commands | Support `--account primary` and `--account sister` for `login`, `inspect`, `dry-run`, `verify`, `verify-save`, `check-setup`, `save`, `recover`, and `status`. An omitted selector targets primary. Reject an unknown slot before browser launch. All write commands use the selected account's budget, binding, and journal. The supervised `verify-save` flow allows one explicitly started attempt while scheduling is Off. Restrict the legacy setup and minute-test tools to primary-only operation and enforce the shared browser lock when they run. |
+| Dashboard | Keep the loopback server and protected activation request. Status includes one shared next-batch time and redacted per-account results. Use an explicit account selector for activity pages, with each cursor scoped to its account. Add a protected `POST /api/resume` that acknowledges and clears the current shared hold under the control lock after its conditions are met. Resume preserves activation, the schedule, and budgets. Apply the existing host, origin, request size, and CSRF protections to writes. |
+| Account data | Primary retains its existing `.local/` state and `.local/browser/<channel>/` session in place. Use `.local/accounts/sister/` as the sister's account root, including her own `browser/<channel>/`, budget, journal, state, validation, and JSONL history. Keep stable slot identifiers independent of display labels. |
+| Shared data | Use a versioned file under `.local/` for the batch ID, next scheduled time, consumed Windows marker, membership and per-account reservation or terminal status, and any worker-wide hold. Keep private values in account-local storage. Use atomic writes, validate before reservation, and correlate per-account reservations with batch IDs. Read legacy primary records whose batch ID is absent. |
+
+Maintain redaction across CLI, logs, history, and API responses. Retry, skipped-work, and recovery diagnostics may expose the account label, reason code, and applicable time. Keep credentials, session material, raw identity values, names, and selectors out of these outputs. The browser and account files remain Git-ignored and private to the scheduled Windows user.
+
 No database or public HTTP API is needed. Local commands/files remain the data source. Phase 4 adds a private loopback dashboard with `GET /api/status` and protected `POST /api/activation`; it does not expose journals or browser state. Naukri is accessed through its web UI, not an undocumented API.
 
 | Command | Behavior |

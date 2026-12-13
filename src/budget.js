@@ -4,10 +4,12 @@ export function validateBudget(budget) {
   if (!budget || budget.version !== 1 || !Number.isFinite(Date.parse(budget.startedAt)) ||
       (budget.mode !== undefined && !['minute-test', 'scheduled'].includes(budget.mode)) ||
       !validInterval(budget.mode, budget.intervalMs) ||
+      (budget.batchId !== undefined && (budget.mode !== 'scheduled' || typeof budget.batchId !== 'string' || !budget.batchId)) ||
       typeof budget.cycleId !== 'string' || !budget.cycleId ||
       typeof budget.closed !== 'boolean' || typeof budget.blocked !== 'boolean' ||
       !Array.isArray(budget.attempts) || budget.attempts.length < 1 || budget.attempts.length > 2 ||
       budget.attempts.some(a => !a.id || !Number.isFinite(Date.parse(a.startedAt)) ||
+        (a.finishedAt !== undefined && (!Number.isFinite(Date.parse(a.finishedAt)) || Date.parse(a.finishedAt) < Date.parse(a.startedAt))) ||
         (a.failedAt !== undefined && (!Number.isFinite(Date.parse(a.failedAt)) || Date.parse(a.failedAt) < Date.parse(a.startedAt))) ||
         !['running', 'failed', 'success'].includes(a.outcome) || !['cycle', 'recovery'].includes(a.action))) {
     throw new Error('Invalid hourly budget; manual reconciliation required');
@@ -18,7 +20,7 @@ export function validateBudget(budget) {
 function validInterval(mode, ms) {
   if (!Number.isFinite(ms)) return false;
   if (mode === 'minute-test') return ms === 60000;
-  if (mode === 'scheduled') return ms >= 1500000 && ms <= 2700000 && ms % 1000 === 0;
+  if (mode === 'scheduled') return ms >= 300000 && ms <= 7500000 && ms % 1000 === 0;
   return ms >= 3600000;
 }
 
@@ -40,7 +42,7 @@ export function budgetStatus(budget, now = Date.now()) {
   };
 }
 
-export function reserveAttempt(previous, { now, minimumIntervalMinutes, cycleId, action, minuteTest = false, scheduledIntervalMs }) {
+export function reserveAttempt(previous, { now, minimumIntervalMinutes, cycleId, action, minuteTest = false, scheduledIntervalMs, batchWindow }) {
   if (minuteTest ? minimumIntervalMinutes !== 1 : minimumIntervalMinutes < 60) throw new Error('Invalid attempt interval');
   if (previous) validateBudget(previous);
   if (previous && (previous.mode === 'minute-test') !== minuteTest) throw new Error('Budget mode mismatch');
@@ -49,14 +51,20 @@ export function reserveAttempt(previous, { now, minimumIntervalMinutes, cycleId,
     if (!['ready', 'retry-ready'].includes(status.budgetState)) return { skipped: true, ...status };
   }
   const active = previous && now < Date.parse(previous.startedAt) + previous.intervalMs;
+  if (batchWindow) {
+    if (now < batchWindow.startedAt || now >= batchWindow.nextAt) return { skipped: true, budgetState: 'batch-expired' };
+    if (active && previous.batchId !== batchWindow.id) return { skipped: true, budgetState: 'previous-window-active' };
+    scheduledIntervalMs = batchWindow.nextAt - batchWindow.startedAt;
+  }
   const budget = active ? structuredClone(previous) : {
-    version: 1, startedAt: new Date(now).toISOString(), intervalMs: scheduledIntervalMs ?? minimumIntervalMinutes * 60000,
+    version: 1, startedAt: new Date(batchWindow?.startedAt ?? now).toISOString(), intervalMs: scheduledIntervalMs ?? minimumIntervalMinutes * 60000,
     cycleId: cycleId ?? randomUUID(), closed: false, blocked: false, attempts: []
   };
   if (minuteTest) budget.mode = 'minute-test';
   if (!active && scheduledIntervalMs !== undefined) {
-    if (minuteTest || !validInterval('scheduled', scheduledIntervalMs) || scheduledIntervalMs > 2100000) throw new Error('Invalid scheduled interval');
+    if (minuteTest || !validInterval('scheduled', scheduledIntervalMs)) throw new Error('Invalid scheduled interval');
     budget.mode = 'scheduled';
+    if (batchWindow) budget.batchId = batchWindow.id;
   }
   const attempt = { id: randomUUID(), startedAt: new Date(now).toISOString(), action, outcome: 'running' };
   budget.attempts.push(attempt);

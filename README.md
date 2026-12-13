@@ -1,5 +1,13 @@
 # Naukri Profile Scheduler
 
+> **V2 rollout.** The single-account setup below remains the default. The optional second account uses its own saved browser login and history, with the same Windows worker and one shared schedule. Complete supervised validation for both accounts before enabling it.
+
+## V2 engineering handoff
+
+- [Product requirements](docs/PRD.md) defines the approved behavior, including what happens when one account cannot run.
+- [Implementation checkpoints](docs/IMPLEMENTATION-PHASES.md) assigns engineering work, review checkpoints, and rollout responsibilities.
+- [Validation and release checklist](docs/VALIDATION.md) defines the evidence required to approve the implementation and enable both accounts.
+
 A local Windows app that runs a verified update on your own Naukri profile and tracks the result in a dashboard. Each cycle opens **Basic details**, adds a period to the **Name** field, saves, then restores and verifies the exact original name. The two saves count as one completed update.
 
 Setup is required on each computer. The repository supplies the application and installer. You supply your own browser login, page selectors, and validation results.
@@ -14,6 +22,14 @@ Setup is required on each computer. The repository supplies the application and 
 | **Local dashboard** | Shows worker status, update totals, failures, and pending recovery. The worker can run after you close the dashboard. |
 
 Windows launches the worker, and Node.js decides when a profile update is eligible. Your browser session, settings, and run history stay in the project on your computer.
+
+### Optional second account
+
+Keep the workflow Off during setup. In `config.local.json`, the primary account keeps the top-level browser settings. Add an `accounts.sister` object with `enabled: true`, the sister account's browser settings if different, and its own `permissionConfirmed` after confirming site permission. Each owner signs in manually to their dedicated browser.
+
+Follow the [two-account validation steps](docs/SUPERVISED-VALIDATION.md) to configure a stable identity selector for each account, bind each login, and verify the scheduled browser mode. Use `--account sister` after `--` in npm commands to target the second account. The dashboard shows both account summaries together, and the account picker selects the detailed history. The On/Off switch controls both accounts.
+
+Choose a shared timer target from 5 to 120 minutes. Each batch draws an interval within five minutes of the target, with a minimum interval of five minutes. A target of 30 means 25–35 minutes, and a target of 5 means 5–10 minutes. Saving a new target preserves the current batch and retry budgets. Set `accountLabel` and `accounts.sister.label` in local config to customize the dashboard names.
 
 ## 1. Install on Windows
 
@@ -72,7 +88,7 @@ This makes real profile edits in the configured browser mode. Confirm the origin
 
 ## 4. Install and confirm the schedule
 
-From the project folder, run the permissions script and installer as the Windows user who will run the workflow. The permissions script restricts access to the checkout and its browser session.
+From the project folder, run the permissions script and installer as the Windows user who will run the workflow. The permissions script restricts access to the checkout and its browser session. Clone into a folder under your own Windows user profile. The task installer rejects checkouts that another Windows user could replace through a writable parent folder.
 
 ```powershell
 .\scripts\protect-project.ps1
@@ -81,7 +97,7 @@ Get-ScheduledTask -TaskName 'NaukriProfileScheduler*'
 npm run dashboard
 ```
 
-Expect two Windows tasks, **NaukriProfileScheduler** and **NaukriProfileScheduler-Session**. Open the dashboard at [http://127.0.0.1:4317](http://127.0.0.1:4317), check that the worker is active, and turn the workflow **On**. Use the next eligible time and recent activity to check the first scheduled result. The worker runs in your signed-in Windows session while the computer is awake.
+Expect two Windows tasks, **NaukriProfileScheduler** and **NaukriProfileScheduler-Session**. Open the private dashboard link printed by `npm run dashboard`, check that the worker is active, and turn the workflow **On**. Use the next eligible time and recent activity to check the first scheduled result. The worker runs in your signed-in Windows session while the computer is awake.
 
 The five-minute backup trigger checks whether the worker needs to start. It is separate from the profile update schedule. During normal scheduled operation, the worker selects the next 25–35 minute interval and stores it locally. An already saved interval remains in effect until that cycle finishes. Sign-in or wake can signal a fresh cycle when the saved state allows it. The worker checks pending restoration and retry limits first.
 

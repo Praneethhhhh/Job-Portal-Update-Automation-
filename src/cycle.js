@@ -3,6 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { acquireLock, due, readJson, writeJson } from './core.js';
 import { reserveAttempt, budgetStatus, validateBudget } from './budget.js';
+import { readBindingFingerprint } from './accounts.js';
+import { readBatch } from './batch.js';
 import { recordHistory, readHistory } from './history.js';
 import { WorkflowError, failureCode } from './errors.js';
 import { validateTestSession } from './test-session.js';
@@ -21,6 +23,7 @@ export function validateCycle(cycle) {
       typeof cycle.originalName !== 'string' || !cycle.originalName.trim() ||
       cycle.temporaryName !== cycle.originalName + '.' || !phases.includes(cycle.phase) ||
       typeof cycle.startedAt !== 'string' || !Number.isFinite(Date.parse(cycle.startedAt)) ||
+      (cycle.accountFingerprint !== undefined && !/^[a-f0-9]{64}$/.test(cycle.accountFingerprint)) ||
       (cycle.temporaryVerified !== undefined && typeof cycle.temporaryVerified !== 'boolean')) {
     throw new Error('Invalid recovery journal; manual reconciliation required');
   }
@@ -48,7 +51,7 @@ export function publicCycleStatus(cycle) {
  * Throw on challenge, conflict or ambiguous result. Exceptions may contain PII;
  * this layer never persists exception messages.
  */
-export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60, recoverOnly = false, now = Date.now(), authorize = async () => true, clock, closeAdapter = false, minuteTestSessionId, sessionStartedAt, scheduledIntervalMs, lockReservation }) {
+export async function runCycle({ directory, shared = directory, adapter, minimumIntervalMinutes = 60, recoverOnly = false, reconcileOnly = false, now = Date.now(), authorize = async () => true, clock, closeAdapter = false, minuteTestSessionId, sessionStartedAt, scheduledIntervalMs, lockReservation, batchWindow, onReserved }) {
   const minuteTest = typeof minuteTestSessionId === 'string' && !!minuteTestSessionId;
   if (!Number.isFinite(minimumIntervalMinutes) || (minuteTest ? minimumIntervalMinutes !== 1 : minimumIntervalMinutes < 60)) throw new Error('Minimum interval must be at least 60 minutes outside a bounded minute test');
   await fs.mkdir(directory, { recursive: true });
@@ -59,6 +62,7 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
   const testFile = path.join(directory, 'minute-test.json');
   let cycle;
   let budget, attempt;
+  let historyIds;
   const clockStart = Date.now();
   const currentTime = clock ?? (() => now + Date.now() - clockStart);
   const timestamp = () => new Date(currentTime()).toISOString();
@@ -67,7 +71,7 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
     at: timestamp(), action: attempt.action, outcome, phase: cycle?.phase ?? 'before-editor',
     ...(minuteTest ? { mode: 'minute-test' } : {}),
     ...(reason ? { reason } : {})
-  });
+  }, historyIds);
   const persist = async phase => {
     cycle = { ...cycle, phase };
     validateCycle(cycle);
@@ -82,6 +86,8 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
     const state = await readJson(stateFile, {});
     await writeJson(stateFile, { ...state, status: 'success', lastSuccessAt: timestamp(), cycleId: cycle.id, lastError: null });
     attempt.outcome = 'success';
+    attempt.updateCompleted = cycle.temporaryVerified === true;
+    attempt.finishedAt = timestamp();
     budget.closed = true;
     await writeJson(budgetFile, budget);
     await fs.unlink(journalFile);
@@ -100,9 +106,16 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
   };
   let releaseReservation;
   try {
+    if ((await readBatch(shared)).hold) return { outcome: 'skipped', reason: 'shared-hold' };
     if (!(await authorize())) return { outcome: 'skipped', reason: 'workflow-off' };
     cycle = await readJson(journalFile, null);
-    if (cycle) validateCycle(cycle);
+    const accountFingerprint = await readBindingFingerprint(directory);
+    if (cycle) {
+      validateCycle(cycle);
+      if (!reconcileOnly && accountFingerprint !== (cycle.accountFingerprint ?? null)) {
+        return { outcome: 'skipped', reason: 'account-identity-recovery-mismatch' };
+      }
+    }
     const testSession = await readJson(testFile, null);
     if (testSession) validateTestSession(testSession);
     if (minuteTest) {
@@ -115,6 +128,7 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
     }
     // Validate storage before reserving or accessing the browser.
     const history = await readHistory(directory);
+    historyIds = new Set(history.map(row => row.eventId));
     if (recoverOnly && !cycle) return { outcome: 'nothing-to-recover' };
     const state = await readJson(stateFile, {});
     const previous = await readJson(budgetFile, null);
@@ -148,14 +162,15 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
       // Idempotently repair a missing failure event after a process/storage
       // interruption, including a crash between budget and history writes.
       for (const prior of previous.attempts.filter(a => a.outcome === 'failed')) {
-        if (history.some(row => row.eventId === `${prior.id}:failed`)) continue;
+        if (historyIds.has(`${prior.id}:failed`)) continue;
         await recordHistory(directory, {
           eventId: `${prior.id}:failed`, cycleId: previous.cycleId, attemptId: prior.id,
           at: prior.failedAt, action: prior.action,
           outcome: prior.action === 'recovery' ? 'recovery-failed' : 'cycle-failed', reason: prior.reason ?? 'process-interrupted'
-        });
+        }, historyIds);
       }
     }
+    if (reconcileOnly) return { outcome: 'skipped', reason: 'interruption-reconciled' };
     if (unusedJournal && recoverOnly) {
       await fs.unlink(journalFile);
       return { outcome: 'nothing-to-recover', reason: 'no-save-was-sent' };
@@ -172,12 +187,19 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
       if (now < retryAt) return { outcome: 'skipped', reason: 'retry-wait', nextEligibleAt: new Date(retryAt).toISOString() };
     }
     const resumeCycle = unusedJournal ? null : cycle;
-    const reserved = reserveAttempt(freshSession ? null : previous, { now, minimumIntervalMinutes, cycleId: resumeCycle?.id, action: resumeCycle ? 'recovery' : 'cycle', minuteTest, scheduledIntervalMs });
+    const reserved = reserveAttempt(freshSession ? null : previous, { now, minimumIntervalMinutes, cycleId: resumeCycle?.id, action: resumeCycle ? 'recovery' : 'cycle', minuteTest, scheduledIntervalMs, batchWindow });
     if (reserved.skipped) return { outcome: 'skipped', reason: reserved.budgetState, nextEligibleAt: reserved.nextEligibleAt };
     if (lockReservation) {
       releaseReservation = await lockReservation();
+      if ((await readBatch(shared)).hold) return { outcome: 'skipped', reason: 'shared-hold' };
       if (!(await authorize({ reservation: true }))) return { outcome: 'skipped', reason: 'workflow-off' };
     }
+    try { await adapter.reserveBrowser?.(); }
+    catch (error) {
+      if (error.code === 'EEXIST') return { outcome: 'skipped', reason: 'browser-busy' };
+      throw error;
+    }
+    if (batchWindow && currentTime() >= batchWindow.nextAt) return { outcome: 'skipped', reason: 'batch-expired' };
     if (unusedJournal) {
       await fs.unlink(journalFile);
       cycle = null;
@@ -189,6 +211,7 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
       await writeJson(testFile, testSession);
     }
     await writeJson(budgetFile, budget);
+    await onReserved?.(attempt);
     if (releaseReservation) {
       await releaseReservation();
       releaseReservation = undefined;
@@ -198,6 +221,7 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
     if (cycle) return await restore(await adapter.readName());
     cycle = createCycle(await adapter.readName());
     cycle.id = budget.cycleId;
+    if (accountFingerprint) cycle.accountFingerprint = accountFingerprint;
     await persist('prepared');
     await persist('temporary-submit-intent');
     await adapter.saveName(cycle.originalName, cycle.temporaryName);
@@ -206,7 +230,10 @@ export async function runCycle({ directory, adapter, minimumIntervalMinutes = 60
     await persist('temporary-verified');
     return await restore(cycle.temporaryName);
   } catch (error) {
-    if (!attempt) throw new Error('Local state invalid; manual reconciliation required');
+    if (!attempt) {
+      if (error.code === 'EEXIST') return { outcome: 'skipped', reason: 'already-running' };
+      throw new Error('Local state invalid; manual reconciliation required');
+    }
     const reason = failureCode(error);
     // These adapter outcomes are emitted before clicking Save. Keep the
     // journal if a temporary save may have happened or recovery was underway.

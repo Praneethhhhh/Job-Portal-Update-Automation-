@@ -1,5 +1,18 @@
 # Implementation checkpoints
 
+## V2 delivery handoff
+
+**Status: documentation ready for engineering.** The SDE chat owns code and test changes. The code reviewer chat verifies the implementation against the linked requirements. The project owner approves the live cutover. The checkpoints below govern v2, followed by the original v1 milestone record.
+
+| Checkpoint | SDE deliverable | Reviewer acceptance |
+| --- | --- | --- |
+| 1. Account data and guard | Resolve the two slots through a single account context. Preserve the primary paths, provision separate sister paths and browser profile, implement identity binding, and route browser-capable commands through a shared lock. [Architecture](ARCHITECTURE.md) · [Interfaces](INTERFACES-AND-DATA.md) | Legacy primary files remain readable. A wrong or duplicate login cannot write. Every browser entry point uses the right context and lock. |
+| 2. Batch, retries, and recovery | Add the durable shared batch above the existing account cycle. Add worker-wide holds and account-local attention handling. Resume after interruption and honor Off and Windows task state at each reservation. [Scheduling](DASHBOARD-AND-SCHEDULING.md) · [Retry policy](RETRY-POLICY.md) | Verify persistence at reservation and completion boundaries, independent failures, no duplicate updates, and one browser at a time. |
+| 3. Dashboard, commands, and Windows integration | Add per-account readiness and history, account-aware CLI options, operator resume controls, and Windows ACL checks for both profile roots. Keep one control for activation and use the same installed tasks. [Interfaces](INTERFACES-AND-DATA.md) · [Operation](OPERATION.md) | Verify redaction, local request protections, status under partial failure, old command defaults, and coverage of auxiliary browser tools. |
+| 4. Release and rollback | Run the regression suite in normal Windows, confirm primary-only operation, capture approved supervised checks for both slots, and observe the first shared batch. Confirm rollback with per-account history and pending state intact. [Release checklist](VALIDATION.md) | Match evidence to each V2 requirement. Flag any missing live identifier, permission, supervised check, or Windows verification as a release blocker. |
+
+Work through checkpoints 1–3 in order. The system must be safe with the sister slot absent or disabled before introducing a live second session. Review the repository implementation separately from the owner's approval to operate against both live accounts.
+
 ## Phase 1 — cycle state and recovery (implemented)
 
 `src/cycle.js` provides the two-save cycle coordinator with a browser-independent adapter, exact original/temporary names, persisted write intent, conservative recovery, recover-only operation, hourly attempt reservation and a shared exclusive lock. JSON writes flush file contents before replacement. This improves process-crash recovery; it does not make remote saves atomic or guarantee recovery from storage hardware failure.

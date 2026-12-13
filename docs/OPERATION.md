@@ -1,8 +1,28 @@
 # Phase 4 operation
 
+## V2 cutover, daily operation, and rollback
+
+This runbook applies after V2 is implemented and approved for release. The sections below capture the v1 operating procedure and deployment history.
+
+**Cutover.** Turn the dashboard Off, let the active attempt finish, and pause the existing Windows worker before changing code. Preserve the current private config and local state in place. Check both Windows tasks, local ACLs, and any pending recovery before resuming. Add the optional sister slot with the global switch Off and follow [supervised validation](SUPERVISED-VALIDATION.md) for both accounts. Resume the same worker, turn the dashboard On, and record the first shared scheduled result, including the next batch time and each account's exact restoration. Existing saved cooldown and per-account budgets still apply.
+
+| Dashboard state | Operator action |
+| --- | --- |
+| One account needs login or attention | Check that slot's status. Reconnect or resolve its reported problem. Leave the healthy slot active if desired. |
+| Restoration pending | Check the slot's `status`. For manual recovery with two accounts, turn the workflow Off and run that slot's `recover` command when its budget allows. Confirm the bound identity before taking any recovery action. |
+| Shared access or rate-limit hold | Leave both slots idle until the restriction clears and any stated wait has elapsed. Use the protected resume control to clear the hold, then check the next shared run. |
+| Shared browser cleanup hold | Confirm that the scheduler-controlled browser has exited. Use the protected resume control to clear the hold and inspect pending recovery before starting fresh work. |
+| Off | The reserved attempt may finish. Ready, queued, and retrying work waits for activation and the next eligible run. |
+
+**Return to one account.** Turn the workflow Off and let a reserved attempt finish. Check both slots for recovery. Resolve a pending sister restoration before disabling her slot, or retain the journal and explicitly schedule a supervised recovery before retiring her setup. Disable the sister slot and turn the shared workflow On for primary. Keep both account directories and history. For a code rollback, first pause the worker and confirm v1 primary budget and journal readers can read the primary state. Preserve the latest primary records and V2's sister files. Resume the original tasks only after primary-only status and recovery are verified.
+
 ## Local dashboard
 
-Run `npm run dashboard` and open `http://127.0.0.1:4317`. Keep that terminal running while using the page. The page works offline, uses no external assets and polls local status every 15 seconds. Its counts come from durable history, with daily boundaries in Asia/Calcutta. Completed updates, failed attempts and pending restoration remain separate. Corrupt state shows unavailable counts instead of fabricated zeros. Task status comes from Windows; read/probe failures show unknown.
+Run `npm run dashboard` and open the private link it prints. Keep that terminal running while using the page. The link authorizes dashboard access for this server run, so keep it private. The page works offline, uses no external assets and polls local status every 15 seconds. Its counts come from durable history, with daily boundaries in Asia/Calcutta. Completed updates, failed attempts and pending restoration remain separate. Corrupt state shows unavailable counts instead of fabricated zeros. Task status comes from Windows; read/probe failures show unknown.
+
+The task installer copies a signature-verified Windows Node executable into `.local/scheduled-runtime/` the first time it installs the tasks. Both tasks use that copy so a change to the Node installation on PATH does not redirect or break scheduled launches. Reinstall both tasks after upgrading from an older version that used Node directly from PATH.
+
+To update the pinned Node version, install the new signed Node version, turn the workflow Off, and pause the Windows worker. After the worker and session marker have finished, move the old `.local/scheduled-runtime/node.exe` aside and reinstall both tasks. The installer verifies the new copy before registering it. Keep the checkout under a directory controlled by your Windows user or administrator, since a writable parent can let another user replace the entire checkout path.
 
 Recent Activity shows up to 20 records per page. Use **Next** and **Previous** to fetch another page, or **Refresh** to return to the newest records. The newest page refreshes when history changes, while older pages stay in place. The dashboard reads activity in chunks from the end of `.local/history.jsonl`, using a file offset to retrieve older records. Status polling fetches totals separately, streams the journal when totals need refreshing, and caches the counters while the file and local date stay unchanged.
 

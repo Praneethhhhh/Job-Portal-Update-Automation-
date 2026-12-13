@@ -1,5 +1,17 @@
 # System architecture
 
+## V2 design for engineering
+
+The existing managed worker remains the Windows entry point. Its coordinator owns one durable schedule and invokes the existing cycle logic with the selected account's configuration, directory, browser adapter, and authorization. Keep v1's code paths for a primary-only installation usable with its existing files. The sections below describe the v1 architecture.
+
+1. Under the existing worker ownership lock, read shared control, the current Windows sign-in or wake marker, and the durable batch. Select an eligible account from that batch, with pending restoration first and primary first among accounts with equal priority.
+2. Acquire a shared browser-work lock before taking an account lock. Apply this ordering to every browser-capable entry point, including diagnostics, manual login, verification, test mode, and recovery. Use the control lock for the short reservation and activation transactions. Recheck activation, inclusion, account configuration, validation, and managed task availability before a scheduled reservation.
+3. Persist the account's reservation and its batch association before launching its browser. The browser launcher derives its directory from the selected account context. Use the same context for validation, the journal, budget, and history throughout the attempt. Verify the bound identity in the site UI before any write.
+4. Close the context before releasing browser ownership and selecting the next account. If close fails and browser exit cannot be confirmed, persist a shared cleanup hold. Block new launches until the operator confirms cleanup. A restart must honor that hold.
+5. Resume using persisted attempt and journal state. A batch member whose terminal outcome was recorded must never start again for that batch. Reconcile the account's persisted reservation if the worker stopped before updating its batch summary. Use stable IDs and idempotent history finalization to avoid counting the same update twice.
+
+Keep the current batch and account data distinct. Invalid shared schedule or control state prevents reservation. Invalid account-local state isolates the affected slot. The dashboard reads each account independently so one bad history does not hide the other. Extend Windows access checks to cover both private browser roots and keep the existing Chromium network capability exception limited to its specific subdirectories. See [interfaces and data](INTERFACES-AND-DATA.md) and [batch scheduling](DASHBOARD-AND-SCHEDULING.md).
+
 ## What runs on Windows
 
 | Component | Responsibility |

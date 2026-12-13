@@ -6,13 +6,17 @@ import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson, acquireLock } from '../src/core.js';
-import { createCycle } from '../src/cycle.js';
+import { createCycle, runCycle } from '../src/cycle.js';
 import { configurationId } from '../src/verification.js';
-import { automationReadiness, operationStatus } from '../src/operation.js';
+import { activationReadiness, automationReadiness, operationStatus } from '../src/operation.js';
 import { runScheduledTick, acquireRunnerLock } from '../src/scheduler.js';
 import { startDashboard } from '../src/dashboard.js';
 import { WorkflowError } from '../src/errors.js';
 import { chromium } from 'playwright';
+import { accountContext, readBindingFingerprint, verifyAccountIdentity } from '../src/accounts.js';
+import { openBatch, readBatch, writeBatch } from '../src/batch.js';
+import { reserveAttempt } from '../src/budget.js';
+import { readWorkerStatus, workerStatusWriter } from '../src/worker-status.js';
 
 const sourceRoot = fileURLToPath(new URL('../', import.meta.url));
 const start = Date.parse('2026-11-23T04:50:00Z');
@@ -35,7 +39,7 @@ async function fixture(fn) {
     async saveName(expected, next) { assert.equal(model.name, expected); model.name = next; model.saves.push(next); },
     async close() { model.closes++; }
   });
-  const options = { root, directory, createAdapter, now: start };
+  const options = { root, directory, createAdapter, now: start, intervalMs: () => 2100000 };
   try { await fn({ root, directory, config, configFile, saveConfig, model, options }); }
   finally { await fs.rm(root, { recursive: true, force: true }); }
 }
@@ -54,6 +58,405 @@ test('automation requires valid configuration and explicit site permission', asy
   assert.equal((await automationReadiness(directory, config)).ready, true);
   for (const invalid of [{ ...config, permissionConfirmed: false }, { ...config, timeoutMs: 0 }, { ...config, headless: false }, { ...config, timeoutMs: 2000 }]) {
     assert.equal((await automationReadiness(directory, invalid)).ready, false);
+  }
+}));
+
+test('worker heartbeat reports redacted waits and avoids repeating writes every tick', async () => fixture(async ({ directory }) => {
+  let now = start;
+  const report = workerStatusWriter(directory, () => now);
+  await report({ outcome: 'skipped', reason: 'migration-cooldown', privateValue: 'never persist' });
+  const file = path.join(directory, 'worker-status.json');
+  assert.deepEqual(await readJson(file), { at: start, code: 'migration-cooldown' });
+  now += 15000;
+  await report({ outcome: 'skipped', reason: 'migration-cooldown' });
+  assert.equal((await readJson(file)).at, start);
+  await report({ outcome: 'skipped', reason: 'task-unavailable' });
+  assert.equal((await readWorkerStatus(directory)).at, new Date(now).toISOString());
+  assert.match((await readWorkerStatus(directory)).message, /Windows Task Scheduler/);
+  const nextEligibleAt = new Date(now + 60000).toISOString();
+  await report({ outcome: 'skipped', reason: 'attempt-spacing', nextEligibleAt });
+  assert.equal((await readWorkerStatus(directory)).nextAt, nextEligibleAt);
+}));
+
+async function enableBoth(directory, config, saveConfig) {
+  await saveConfig({ enabled: true, accounts: { sister: { enabled: true, permissionConfirmed: true } } });
+  const sister = accountContext(directory, config, 'sister');
+  await fs.mkdir(sister.directory, { recursive: true });
+  await writeJson(path.join(sister.directory, 'validation.json'), await readJson(path.join(directory, 'validation.json')));
+}
+
+test('dual activation requires distinct bindings and current validation in both slots', async () => fixture(async ({ directory, config, saveConfig }) => {
+  await saveConfig({ selectors: { ...config.selectors, identity: '#identity' } });
+  const evidence = await readJson(path.join(directory, 'validation.json'));
+  for (const check of Object.values(evidence.checks)) check.configurationId = configurationId(config);
+  await writeJson(path.join(directory, 'validation.json'), evidence);
+  await enableBoth(directory, config, saveConfig);
+  assert.equal((await activationReadiness(directory, config)).ready, false);
+  await verifyAccountIdentity(accountContext(directory, config), 'fixture-primary', { bind: true });
+  const sister = accountContext(directory, config, 'sister');
+  await verifyAccountIdentity(sister, 'fixture-sister', { bind: true });
+  assert.equal((await activationReadiness(directory, config)).ready, false, 'legacy evidence cannot certify bound accounts');
+  for (const slot of ['primary', 'sister']) {
+    const account = accountContext(directory, config, slot);
+    const file = path.join(account.directory, 'validation.json');
+    const report = await readJson(file);
+    for (const check of Object.values(report.checks)) check.fingerprint = await readBindingFingerprint(account.directory);
+    await writeJson(file, report);
+  }
+  assert.equal((await activationReadiness(directory, config)).ready, true);
+  await saveConfig({ accounts: { sister: { ...config.accounts.sister, headless: false } } });
+  assert.equal((await activationReadiness(directory, config)).ready, false);
+  await saveConfig({ accounts: { sister: { ...config.accounts.sister, headless: true } } });
+  await fs.unlink(path.join(sister.directory, 'identity.json'));
+  await verifyAccountIdentity(sister, 'replacement-sister', { bind: true });
+  assert.equal((await activationReadiness(directory, config)).ready, false, 'a replacement identity needs its own evidence');
+}));
+
+test('enabling sister during a primary-only reservation requires a new batch tick', async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+  await saveConfig({ enabled: true });
+  let switched = false;
+  const result = await runScheduledTick({ ...options, canRun: async () => {
+    switched = true;
+    await enableBoth(directory, config, saveConfig);
+    return true;
+  } });
+  assert.equal(switched, true);
+  assert.equal(result.outcome, 'skipped');
+  assert.equal(model.reads, 0);
+  assert.equal(await readJson(path.join(directory, 'budget.json'), null), null);
+  assert.equal((await runScheduledTick(options)).account, 'primary');
+  assert.deepEqual(Object.keys((await readBatch(directory)).window.members), ['primary', 'sister']);
+}));
+
+test('shared worker gives each account its turn and spaces the four attempts', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const names = { primary: 'Primary', sister: 'Sister' };
+  const saves = [];
+  const failures = { primary: 2, sister: 1 };
+  const tick = (now, canRun) => runScheduledTick({ ...options, now, canRun, intervalMs: () => 1500000,
+    createAdapter: (_, { slot }) => ({
+      async readName() {
+        if (failures[slot]-- > 0) throw new WorkflowError('offline', true);
+        return names[slot];
+      },
+      async saveName(expected, next) { assert.equal(names[slot], expected); names[slot] = next; saves.push(slot); },
+      async close() {}
+    })
+  });
+  assert.equal((await tick(start)).account, 'primary');
+  let next = (await readBatch(directory)).nextAttemptAt;
+  assert.equal((await tick(next - 1)).reason, 'attempt-spacing');
+  assert.equal((await tick(next, async () => false)).outcome, 'skipped');
+  assert.equal((await tick(next)).account, 'primary');
+  next = (await readBatch(directory)).nextAttemptAt;
+  assert.equal((await tick(next - 1)).reason, 'attempt-spacing');
+  assert.equal((await tick(next)).account, 'sister');
+  next = (await readBatch(directory)).nextAttemptAt;
+  assert.equal((await tick(next - 1)).reason, 'attempt-spacing');
+  assert.equal((await tick(next)).account, 'sister');
+  assert.equal((await tick(next + 120000)).outcome, 'skipped');
+  assert.deepEqual(saves, ['sister', 'sister']);
+  assert.equal((await readBatch(directory)).window.nextAt, start + 1500000);
+  assert.equal((await tick(start + 1500000)).account, 'primary');
+}));
+
+test('site restriction holds both accounts across worker ticks', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const launches = [];
+  const createAdapter = (_, { slot }) => ({
+    async readName() { launches.push(slot); throw new WorkflowError('access-restricted'); },
+    async close() {}
+  });
+  assert.equal((await runScheduledTick({ ...options, createAdapter })).reason, 'access-restricted');
+  assert.equal((await runScheduledTick({ ...options, createAdapter, now: start + 3600000 })).reason, 'shared-hold');
+  const sister = accountContext(directory, config, 'sister');
+  const manual = await runCycle({ directory: sister.directory, shared: directory, adapter: createAdapter(null, sister) });
+  assert.equal(manual.reason, 'shared-hold');
+  assert.equal(await readJson(path.join(sister.directory, 'budget.json'), null), null);
+  assert.deepEqual(launches, ['primary']);
+}));
+
+test('a sister login challenge preserves her recovery while primary remains eligible', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const sister = accountContext(directory, config, 'sister');
+  const pending = { ...createCycle('Sister'), phase: 'temporary-submit-intent' };
+  await writeJson(path.join(sister.directory, 'pending-cycle.json'), pending);
+  const launches = [];
+  const names = { primary: 'Primary', sister: 'Sister.' };
+  const createAdapter = (_, { slot }) => ({
+    async readName() {
+      launches.push(slot);
+      if (slot === 'sister') throw new WorkflowError('authentication-required');
+      return names[slot];
+    },
+    async saveName(expected, next) { assert.equal(names[slot], expected); names[slot] = next; },
+    async close() {}
+  });
+  const tick = now => runScheduledTick({ ...options, now, createAdapter, intervalMs: () => 1500000 });
+  assert.equal((await tick(start)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  assert.equal((await tick(start + 1500000)).account, 'primary');
+  assert.equal(launches.filter(slot => slot === 'sister').length, 1);
+  assert.deepEqual(await readJson(path.join(sister.directory, 'pending-cycle.json')), pending);
+  await tick((await readBatch(directory)).nextAttemptAt);
+  assert.equal((await readBatch(directory)).window.members.sister.state, 'attention');
+}));
+
+test('migration preserves a primary cooldown and rollback preserves the sister state files', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await saveConfig({ enabled: true });
+  assert.equal((await runScheduledTick(options)).outcome, 'restored');
+  const legacy = await readJson(path.join(directory, 'budget.json'));
+  assert.equal(legacy.batchId, undefined);
+  await enableBoth(directory, config, saveConfig);
+  const sister = accountContext(directory, config, 'sister');
+  const tick = now => runScheduledTick({ ...options, now, createAdapter: options.createAdapter });
+  const next = start + legacy.intervalMs;
+  assert.equal((await tick(next - 1)).reason, 'migration-cooldown');
+  assert.equal((await tick(next)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  assert.ok((await readBatch(directory)).lastBatchCompletedAt);
+  const sisterBudget = await readJson(path.join(sister.directory, 'budget.json'));
+  await saveConfig({ accounts: { sister: { ...config.accounts.sister, enabled: false } } });
+  assert.equal((await tick(next + 2100000)).account, 'primary');
+  assert.deepEqual(await readJson(path.join(sister.directory, 'budget.json')), sisterBudget);
+  assert.deepEqual(Object.keys((await readBatch(directory)).window.members), ['primary']);
+}));
+
+test('migration honors 60 seconds after the last legacy failure', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const failedAt = start - 10000;
+  const timestamp = value => new Date(value).toISOString();
+  await writeJson(path.join(directory, 'budget.json'), {
+    version: 1, startedAt: timestamp(start - 3660000), intervalMs: 3600000, cycleId: 'legacy',
+    closed: false, blocked: false,
+    attempts: [0, 1].map(index => ({
+      id: 'legacy-' + index, startedAt: timestamp(start - 3660000 + index * 60000),
+      failedAt: timestamp(index ? failedAt : start - 3660000), action: 'cycle', outcome: 'failed'
+    }))
+  });
+  assert.equal((await runScheduledTick(options)).reason, 'migration-cooldown');
+  const next = await runScheduledTick({ ...options, now: failedAt + 60000 });
+  assert.equal(next.account, 'primary');
+}));
+
+test('a failed history write cannot hand off to sister before a retry is decided', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const history = path.join(directory, 'history.jsonl');
+  const backup = path.join(directory, 'history.snapshot');
+  const launched = [];
+  let inject = true;
+  const createAdapter = (settings, account) => {
+    const adapter = options.createAdapter(settings, account);
+    return {
+      ...adapter,
+      async readName() {
+        launched.push(account.slot);
+        if (inject && account.slot === 'primary') {
+          inject = false;
+          await fs.rename(history, backup);
+          await fs.mkdir(history);
+          throw new WorkflowError('offline', true);
+        }
+        return adapter.readName();
+      }
+    };
+  };
+  const tick = now => runScheduledTick({ ...options, createAdapter, now });
+  assert.equal((await tick(start)).reason, 'attempt-state-reconciliation');
+  await fs.rmdir(history);
+  await fs.rename(backup, history);
+  const budget = await readJson(path.join(directory, 'budget.json'));
+  const retryAt = Date.parse(budget.attempts[0].failedAt) + 60000;
+  assert.equal((await tick(retryAt - 1)).reason, 'attempt-spacing');
+  assert.deepEqual(launched, ['primary']);
+  assert.equal((await tick(retryAt)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+}));
+
+test('a finished minute test on primary does not delay sister', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  await writeJson(path.join(directory, 'minute-test.json'), {
+    version: 1, id: 'finished-test', status: 'completed', startedAt: new Date(start - 120000).toISOString(),
+    expiresAt: new Date(start + 180000).toISOString(), lastAttemptAt: new Date(start - 5000).toISOString(),
+    cyclesStarted: 2, cyclesCompleted: 2
+  });
+  const result = await runScheduledTick(options);
+  assert.equal(result.account, 'sister');
+  assert.equal((await readBatch(directory)).window.members.primary.state, 'skipped');
+}));
+
+test('post-sign-in tick preserves completed budgets and runs both accounts in the next window', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const tick = now => runScheduledTick({ ...options, now });
+  assert.equal((await tick(start)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  const previous = await readBatch(directory);
+  const signIn = previous.nextAttemptAt + 1000;
+  await writeJson(path.join(directory, 'windows-session.json'), { at: new Date(signIn).toISOString() });
+  assert.equal((await tick(signIn)).outcome, 'skipped');
+  assert.equal((await readBatch(directory)).window.id, previous.window.id);
+  assert.equal((await tick(previous.window.nextAt)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  assert.equal((await readBatch(directory)).window.members.sister.state, 'completed');
+}));
+
+test('restart reconciles a reservation persisted before its shared record and restores only', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const batch = openBatch(await readBatch(directory), { now: start, includeSister: true, intervalMs: () => 1500000 });
+  await writeBatch(directory, batch);
+  const cycle = createCycle('Primary');
+  const { budget } = reserveAttempt(null, {
+    now: start, minimumIntervalMinutes: 60, cycleId: cycle.id, action: 'cycle', batchWindow: batch.window
+  });
+  await writeJson(path.join(directory, 'budget.json'), budget);
+  await writeJson(path.join(directory, 'pending-cycle.json'), { ...cycle, phase: 'temporary-submit-intent' });
+  const names = { primary: 'Primary.', sister: 'Sister' };
+  const saves = [];
+  const tick = now => runScheduledTick({ ...options, now, createAdapter: (_, { slot }) => ({
+    async readName() { return names[slot]; },
+    async saveName(expected, next) { assert.equal(names[slot], expected); names[slot] = next; saves.push([slot, next]); },
+    async close() {}
+  }) });
+  assert.equal((await tick(start + 1000)).outcome, 'skipped');
+  const interrupted = await readJson(path.join(directory, 'budget.json'));
+  const retryAt = Date.parse(interrupted.attempts[0].failedAt) + 60000;
+  assert.equal(interrupted.attempts[0].reason, 'process-interrupted');
+  assert.equal((await tick(retryAt - 1)).outcome, 'skipped');
+  assert.equal((await tick(retryAt)).account, 'primary');
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  assert.deepEqual(saves, [['primary', 'Primary'], ['sister', 'Sister.'], ['sister', 'Sister']]);
+  assert.equal((await readBatch(directory)).window.members.primary.state, 'completed');
+}));
+
+test('unconfirmed browser close creates a shared hold and stops the next account', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const createAdapter = (_, { slot }) => {
+    assert.equal(slot, 'primary');
+    return {
+      async readName() { throw new WorkflowError('offline', true); },
+      async close() { throw new WorkflowError('browser-close-unconfirmed'); }
+    };
+  };
+  assert.equal((await runScheduledTick({ ...options, createAdapter })).reason, 'browser-close-unconfirmed');
+  assert.equal((await runScheduledTick({ ...options, createAdapter })).reason, 'shared-hold');
+}));
+
+test('an interrupted final primary attempt cannot start sister in the reconciliation tick', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const batch = openBatch(await readBatch(directory), { now: start, includeSister: true, intervalMs: () => 1500000 });
+  const first = reserveAttempt(null, { now: start, minimumIntervalMinutes: 60, action: 'cycle', batchWindow: batch.window });
+  first.attempt.outcome = 'failed';
+  first.attempt.failedAt = new Date(start).toISOString();
+  const retry = reserveAttempt(first.budget, { now: start + 60000, minimumIntervalMinutes: 60, action: 'cycle', batchWindow: batch.window });
+  batch.window.members.primary = { state: 'reserved', attemptId: retry.attempt.id };
+  await writeBatch(directory, batch);
+  await writeJson(path.join(directory, 'budget.json'), retry.budget);
+  const resumed = start + 70000;
+  const tick = now => runScheduledTick({ ...options, now });
+  assert.equal((await tick(resumed)).outcome, 'skipped');
+  const budget = await readJson(path.join(directory, 'budget.json'));
+  const next = Date.parse(budget.attempts.at(-1).failedAt) + 60000;
+  assert.equal((await tick(next - 1)).reason, 'attempt-spacing');
+  assert.equal((await tick(next)).account, 'sister');
+}));
+
+test('an expired batch reconciles an interrupted slot before starting a new batch', async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+  await enableBoth(directory, config, saveConfig);
+  const batch = openBatch(await readBatch(directory), { now: start, includeSister: true, intervalMs: () => 1500000 });
+  const sister = accountContext(directory, config, 'sister');
+  const { budget, attempt } = reserveAttempt(null, {
+    now: batch.window.nextAt - 1000, minimumIntervalMinutes: 60, action: 'cycle', batchWindow: batch.window
+  });
+  batch.window.members.primary = { state: 'completed' };
+  batch.window.members.sister = { state: 'reserved', attemptId: attempt.id };
+  await writeBatch(directory, batch);
+  await writeJson(path.join(sister.directory, 'budget.json'), budget);
+  const now = batch.window.nextAt + 1000;
+  assert.equal((await runScheduledTick({ ...options, now })).outcome, 'skipped');
+  assert.equal(model.reads, 0);
+  assert.equal((await readBatch(directory)).window.id, batch.window.id);
+  const reconciled = (await readJson(path.join(sister.directory, 'budget.json'))).attempts.at(-1);
+  assert.equal(reconciled.reason, 'process-interrupted');
+  const next = Date.parse(reconciled.failedAt) + 60000;
+  assert.equal((await runScheduledTick({ ...options, now: next - 1 })).reason, 'attempt-spacing');
+  assert.equal((await runScheduledTick({ ...options, now: next })).account, 'primary');
+}));
+
+test('dashboard isolates account status and protects resume without resetting the batch', async () => fixture(async ({ root, directory, config, saveConfig }) => {
+  await enableBoth(directory, config, saveConfig);
+  const sister = accountContext(directory, config, 'sister');
+  await fs.writeFile(path.join(sister.directory, 'budget.json'), 'invalid');
+  const batch = openBatch(await readBatch(directory), { now: start, includeSister: true, intervalMs: () => 1500000 });
+  batch.hold = { reason: 'access-restricted', at: start, retryAt: Date.now() + 60000 };
+  await writeBatch(directory, batch);
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
+  try {
+    const { data } = await request(`${dashboard.url}/api/status`);
+    assert.equal(data.accounts.primary.localStateValid, true);
+    assert.equal(data.accounts.sister.localStateValid, false);
+    assert.equal(data.nextBatchAt, new Date(batch.window.nextAt).toISOString());
+    assert.equal((await request(`${dashboard.url}/api/activity?account=sister&before=primary:10`)).status, 400);
+    const body = JSON.stringify({ confirmed: true, holdAt: start });
+    const headers = { Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': data.token };
+    const resume = overrides => request(`${dashboard.url}/api/resume`, { method: 'POST', body, headers: { ...headers, ...overrides } });
+    assert.equal((await resume({ 'X-CSRF-Token': 'bad' })).status, 403);
+    assert.equal((await resume()).status, 409);
+    await writeBatch(directory, { ...batch, hold: { reason: 'access-restricted', at: start } });
+    assert.equal((await resume()).status, 200);
+    assert.deepEqual(await readBatch(directory), { ...batch, hold: null });
+    assert.equal((await request(`${dashboard.url}/api/status`)).data.enabled, true);
+  } finally { await dashboard.close(); }
+}));
+
+test('dashboard shows both accounts and a saved timer applies to the next batch only', async () => fixture(async ({ root, directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  await saveConfig({ accountLabel: 'Account A', accounts: { sister: { ...config.accounts.sister, label: 'Account B' } } });
+  await runScheduledTick(options);
+  const before = await readBatch(directory);
+  const accessKey = 'fixture-dashboard-secret';
+  const authorization = { Authorization: `Bearer ${accessKey}` };
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey });
+  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  try {
+    const page = await browser.newPage();
+    assert.equal((await request(`${dashboard.url}/api/status`)).status, 401);
+    assert.equal((await request(`${dashboard.url}/api/activity`)).status, 401);
+    await page.goto(dashboard.privateUrl);
+    const cards = page.locator('#account-overview article');
+    await cards.nth(1).waitFor({ state: 'visible' });
+    assert.deepEqual(await cards.locator('h3').allTextContents(), ['Account A’s dashboard', 'Account B’s dashboard']);
+    assert.deepEqual(await cards.first().locator('dt').allTextContents(),
+      ['Completed today', 'Completed all time', 'Failed attempts today', 'Failed attempts all time']);
+    await page.locator('#activity tr').first().waitFor({ state: 'visible' });
+    await page.route('**/api/activity?account=sister', route => route.fulfill({ status: 503 }));
+    await page.locator('#account-select').selectOption('sister');
+    await page.locator('#activity-error').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#activity tr').count(), 0);
+    const { data } = await request(`${dashboard.url}/api/status`, { headers: authorization });
+    assert.equal(data.scheduleTargetMinutes, 30);
+    const change = (minutes, token) => request(`${dashboard.url}/api/schedule`, {
+      method: 'POST', headers: { ...authorization, Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': token },
+      body: JSON.stringify({ minutes })
+    });
+    assert.equal((await change(60, 'invalid')).status, 403);
+    assert.equal((await change(4, data.token)).status, 400);
+    assert.equal((await change(5, data.token)).status, 200);
+    await runScheduledTick({ ...options, now: before.window.nextAt, intervalMs: undefined });
+    const short = await readBatch(directory);
+    assert.ok(short.window.nextAt - short.window.startedAt >= 300000 && short.window.nextAt - short.window.startedAt <= 600000);
+    await page.locator('#schedule-minutes').fill('60');
+    const saved = page.waitForResponse(response => response.url().endsWith('/api/schedule') && response.request().method() === 'POST');
+    await page.locator('#save-schedule').click();
+    assert.equal((await saved).status(), 200);
+    assert.equal(await page.locator('#schedule-range').textContent(), '55–65 minutes. Applies to the next window.');
+    assert.deepEqual(await readBatch(directory), short);
+    await runScheduledTick({ ...options, now: short.window.nextAt, intervalMs: undefined });
+    const { window } = await readBatch(directory);
+    assert.notEqual(window.id, before.window.id);
+    assert.ok(window.nextAt - window.startedAt >= 3300000 && window.nextAt - window.startedAt <= 3900000);
+  } finally {
+    await browser.close();
+    await dashboard.close();
   }
 }));
 
@@ -189,7 +592,7 @@ test('a paused/unknown scheduler at reservation prevents a new attempt', async (
 test('dashboard protects Host, Origin and CSRF, validates payloads, and keeps private values out of status', async () => fixture(async ({ root, directory, saveConfig, configFile }) => {
   await saveConfig({ privateValue: 'do-not-display', enabled: true });
   await writeJson(path.join(directory, 'pending-cycle.json'), createCycle('Private Name'));
-  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus });
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
   try {
     assert.equal(dashboard.server.address().address, '127.0.0.1');
     const status = await request(`${dashboard.url}/api/status`);
@@ -220,7 +623,7 @@ test('dashboard protects Host, Origin and CSRF, validates payloads, and keeps pr
 }));
 
 test('On is gated, persists without resetting budget, and corrupt history shows unavailable counts', async () => fixture(async ({ root, directory, saveConfig }) => {
-  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus });
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
   try {
     const status = (await request(`${dashboard.url}/api/status`)).data;
     const activate = () => request(`${dashboard.url}/api/activation`, { method: 'POST', headers: { Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': status.token }, body: '{"enabled":true}' });
@@ -249,7 +652,7 @@ function activityFixture(count) {
 test('activity returns bounded pages and keeps the next cursor stable across appends', async () => fixture(async ({ root, directory }) => {
   const journal = path.join(directory, 'history.jsonl');
   await fs.writeFile(journal, activityFixture(45));
-  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus });
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
   try {
     const status = await request(`${dashboard.url}/api/status`);
     assert.equal(status.data.completedTotal, 45);
@@ -279,7 +682,7 @@ test('activity returns bounded pages and keeps the next cursor stable across app
 test('dashboard browser renders offline, persists On/Off, and fits desktop and mobile', async () => fixture(async ({ root, directory, configFile, saveConfig }) => {
   await saveConfig({ unattendedConfirmed: false });
   await fs.writeFile(path.join(directory, 'history.jsonl'), activityFixture(21));
-  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus });
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
   let browser;
   try {
     browser = await chromium.launch({ channel: 'msedge', headless: true });
@@ -313,12 +716,9 @@ test('dashboard browser renders offline, persists On/Off, and fits desktop and m
     await toggle.click();
     await page.waitForFunction(() => document.querySelector('#activation').getAttribute('aria-checked') === 'false');
     assert.equal((await readJson(configFile)).enabled, false);
-    const qa = path.join(sourceRoot, '.local', 'qa');
-    await fs.mkdir(qa, { recursive: true });
-    await page.screenshot({ path: path.join(qa, 'dashboard-desktop.png'), fullPage: true });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-    await page.screenshot({ path: path.join(qa, 'dashboard-mobile.png'), fullPage: true });
     assert.deepEqual(errors, []);
   } finally { await browser?.close(); await dashboard.close(); }
 }));

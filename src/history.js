@@ -109,14 +109,14 @@ async function streamHistorySummary(directory, size, now) {
 }
 
 // Caller holds the shared run lock. Stable event IDs make finalization replay safe.
-export async function recordHistory(directory, event) {
-  const history = await readHistory(directory);
-  if (history.some(row => row.eventId === event.eventId)) return;
+export async function recordHistory(directory, event, knownIds) {
+  if (knownIds ? knownIds.has(event.eventId) : (await readHistory(directory)).some(row => row.eventId === event.eventId)) return;
   const handle = await fs.open(path.join(directory, 'history.jsonl'), 'a', 0o600);
   try {
     await handle.writeFile(JSON.stringify({ version: 1, ...event }) + '\n');
     await handle.sync();
   } finally { await handle.close(); }
+  knownIds?.add(event.eventId);
 }
 
 function historyCounters() {

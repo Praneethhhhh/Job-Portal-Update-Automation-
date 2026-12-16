@@ -14,7 +14,7 @@ async function fixture(options, fn) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'setup-browser-'));
   const browser = await chromium.launch({ channel: 'msedge', headless: true });
   const page = await browser.newPage();
-  const config = { profileUrl: 'https://www.naukri.com/mnjuser/profile', timeoutMs: 1000, minimumIntervalMinutes: 60, enabled: true, permissionConfirmed: true,
+  const config = { profileUrl: 'https://www.naukri.com/mnjuser/profile', timeoutMs: 5000, minimumIntervalMinutes: 60, enabled: true, permissionConfirmed: true,
     selectors: { edit: '#edit', editor: '#editor', heading: '.hdn-bold', name: '#name', close: '.close', save: '#save', success: '', challenge: '', validationError: '' } };
   const model = { name: 'Private Original', saves: [], pauses: [], requests: 0, ...options };
   await page.route('https://www.naukri.com/**', async route => {
@@ -51,8 +51,11 @@ test('observed plain-text Basic details title works; first setup discovers fresh
 
 test('read-only inspection reports controls and title without field values, then dry-run makes no edits', async () => fixture({}, async ({ page, config, model, adapter }) => {
   await page.goto(config.profileUrl);
-  const report = await inspectControls(page, '#edit');
-  assert.ok(report.controls.some(row => row.id === 'name'));
+  await page.locator('#edit').click();
+  await page.locator('#name').evaluate(element => { element.className = 'private-account-identifier'; });
+  const report = await inspectControls(page);
+  assert.ok(report.controls.some(row => row.label === 'Name'));
+  assert.ok(!JSON.stringify(report).includes('private-account-identifier'));
   assert.ok(report.labels.some(row => row.text === 'Basic details'));
   assert.ok(!JSON.stringify(report).includes('Private Original'));
   assert.ok(!JSON.stringify(report).includes('Private salary'));

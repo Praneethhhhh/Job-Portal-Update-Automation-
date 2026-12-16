@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson } from './core.js';
 import { accountContext, parseAccountFlag } from './accounts.js';
+import { taskAllowsLocalWrites, windowsTaskStatus } from './operation.js';
 import { lazyBrowserAdapter } from './browser.js';
 import { checkSetup, verifyDryRun, verifyCycle } from './verification.js';
 
@@ -24,6 +25,9 @@ try {
     const directory = slot === 'primary' ? shared : (await readAccount()).directory;
     console.log(JSON.stringify({ account: slot, ...await checkSetup({ root, directory, readConfig }) }, null, 2));
   } else {
+    if (command === 'verify-save' && !taskAllowsLocalWrites(await windowsTaskStatus(root))) {
+      throw Object.assign(new Error('Windows scheduler ownership could not be confirmed'), { code: 'INSTALLATION_REQUIRED' });
+    }
     const account = await readAccount();
     const { config, directory } = account;
     if (command === 'verify-save' && account.dualEnabled && config.enabled !== false) {
@@ -38,6 +42,9 @@ try {
     if (command === 'verify-save') console.log('Supervised live check: real Name edits, followed by exact restoration. One attempt; no automatic retry.');
     const options = { directory, shared, config, adapter, background,
       readConfig: async () => {
+        if (command === 'verify-save' && !taskAllowsLocalWrites(await windowsTaskStatus(root))) {
+          throw Object.assign(new Error('Windows scheduler ownership could not be confirmed'), { code: 'INSTALLATION_REQUIRED' });
+        }
         const latest = await readAccount();
         if (command === 'verify-save' && latest.dualEnabled && latest.config.enabled !== false) return { ...latest.config, enabled: undefined };
         return latest.config;
@@ -47,7 +54,9 @@ try {
     if (result.outcome !== 'passed') process.exitCode = 1;
   }
 } catch (error) {
-  const reason = error.code === 'EEXIST'
+  const reason = error.code === 'INSTALLATION_REQUIRED'
+    ? 'Run supervised validation from the active installation after Windows scheduler status is available.'
+    : error.code === 'EEXIST'
     ? 'Another scheduler or verification command held the run lock. Wait for it to finish, then retry.'
     : error.code === 'EPERM' || error.code === 'EACCES'
       ? 'Windows denied access to a local file or lock. Check project folder access.'

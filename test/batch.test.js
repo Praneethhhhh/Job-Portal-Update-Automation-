@@ -3,10 +3,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { openBatch, readBatch, writeBatch } from '../src/batch.js';
+import { openBatch, readBatch, validateBatch, writeBatch } from '../src/batch.js';
 import { reserveAttempt } from '../src/budget.js';
 import { runCycle } from '../src/cycle.js';
 import { readJson } from '../src/core.js';
+import { awaitScheduledTick } from '../src/scheduler.js';
 
 const now = Date.parse('2026-12-11T06:00:00Z');
 const interval = 1500000;
@@ -39,6 +40,40 @@ test('an expired batch waits for a newer supervised cooldown', () => {
   const next = openBatch(current, { ...options, now: deadline, migrationNotBefore: deadline });
   assert.notEqual(next.window.id, current.window.id);
   assert.equal(next.window.startedAt, deadline);
+});
+
+test('sister receives the first turn after primary used the previous window', () => {
+  const options = { includeSister: true, intervalMs: () => interval };
+  const current = openBatch(empty, { ...options, now });
+  current.window.members.primary = { state: 'completed' };
+  const next = openBatch(current, { ...options, now: now + interval });
+  assert.equal(next.window.firstSlot, 'sister');
+  next.window.members.sister = { state: 'completed' };
+  const following = openBatch(next, { ...options, now: now + 2 * interval });
+  assert.equal(following.window.firstSlot, undefined);
+});
+
+test('a timed-out tick returns for shutdown only after the hold is durable', async () => {
+  let persisted = false;
+  const result = await awaitScheduledTick(new Promise(() => {}), async () => { persisted = true; }, 10);
+  assert.equal(result, null);
+  assert.equal(persisted, true);
+
+  let finish;
+  const tick = new Promise(resolve => { finish = resolve; });
+  let settled = false;
+  const wait = awaitScheduledTick(tick, async () => { throw new Error('disk unavailable'); }, 10);
+  const failure = assert.rejects(wait, /disk unavailable/).then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(settled, false);
+  finish({ outcome: 'skipped' });
+  await failure;
+});
+
+test('a shared hold rejects deadlines outside the supported Date range', () => {
+  assert.throws(() => validateBatch({
+    ...empty, hold: { reason: 'access-restricted', at: now, retryAt: Number.MAX_SAFE_INTEGER }
+  }), /Invalid shared batch state/);
 });
 
 test('reserved attempts and shared holds prevent rotation', () => {

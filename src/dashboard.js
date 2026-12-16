@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { acquireLock, readJson, writeJson, validScheduleTarget } from './core.js';
-import { activityDisplay, activationReadiness, operationStatus, windowsTaskStatus } from './operation.js';
+import { activityDisplay, activationReadiness, operationStatus, windowsTaskStatus, taskAllowsLocalWrites, dedicatedBrowsersClosed } from './operation.js';
 import { cachedHistorySummary, readHistoryPage } from './history.js';
 import { accountContext, acquireBrowserLock } from './accounts.js';
 import { readBatch, writeBatch } from './batch.js';
@@ -13,7 +13,7 @@ const displayLabel = (value, fallback) => typeof value === 'string' && value.tri
   ? value.trim().slice(0, 40) : fallback;
 
 export async function startDashboard({ root, directory = path.join(root, '.local'), port = 4317,
-  taskStatus = windowsTaskStatus, accessKey = randomBytes(32).toString('hex') }) {
+  taskStatus = windowsTaskStatus, browsersClosed = dedicatedBrowsersClosed, accessKey = randomBytes(32).toString('hex') }) {
   await fs.mkdir(directory, { recursive: true });
   const token = randomBytes(32).toString('hex');
   const historySummary = cachedHistorySummary(directory);
@@ -55,6 +55,10 @@ export async function startDashboard({ root, directory = path.join(root, '.local
           return json(401, { error: 'Open the private dashboard link printed by npm run dashboard.' });
         }
       }
+      if (req.url.startsWith('/api/') && (await displayTaskStatus(root)).state === 'different-installation') {
+        req.resume();
+        return json(409, { error: 'Windows is running the scheduler from a different installation. Open the dashboard from the installed folder for live activity.' });
+      }
       if (req.method === 'GET' && req.url === '/api/status') {
         const config = await readJson(configFile, {});
         const primary = await operationStatus({ root, directory, taskStatus: displayTaskStatus, historySummary, config });
@@ -78,6 +82,7 @@ export async function startDashboard({ root, directory = path.join(root, '.local
         const worker = await readWorkerStatus(directory).catch(() => null);
         return json(200, { ...primary, accounts, accountLabels, batchStates, hold, worker, scheduleTargetMinutes: config.scheduleTargetMinutes ?? 30,
           lastBatchCompletedAt: batch.lastBatchCompletedAt === undefined ? null : new Date(batch.lastBatchCompletedAt).toISOString(),
+          batchStartedAt: batch.window ? new Date(batch.window.startedAt).toISOString() : null,
           nextBatchAt: batch.window ? new Date(batch.window.nextAt).toISOString() : null, token });
       }
       if (req.method === 'GET' && /^\/api\/activity(?:\?|$)/.test(req.url)) {
@@ -108,6 +113,11 @@ export async function startDashboard({ root, directory = path.join(root, '.local
           received.length !== token.length || !timingSafeEqual(received, Buffer.from(token))) {
         req.resume(); return json(403, { error: 'Invalid local control request. Refresh this page.' });
       }
+      const ownership = await Promise.resolve().then(() => taskStatus(root)).catch(() => ({ state: 'unknown' }));
+      if (!taskAllowsLocalWrites(ownership)) {
+        req.resume();
+        return json(409, { error: 'Windows could not confirm this installation owns the scheduler.' });
+      }
       let body = '', size = 0;
       for await (const chunk of req) {
         size += chunk.length;
@@ -137,7 +147,12 @@ export async function startDashboard({ root, directory = path.join(root, '.local
           if (!batch.hold || batch.hold.at !== change.holdAt) return json(409, { error: 'The hold changed. Refresh and check it again.' });
           if (batch.hold.retryAt > Date.now()) return json(409, { error: 'The site retry deadline has not elapsed.' });
           const releaseBrowser = await acquireBrowserLock(directory);
-          try { await writeBatch(directory, { ...batch, hold: null }); }
+          try {
+            if (batch.hold.reason === 'browser-close-unconfirmed' && !await browsersClosed(directory)) {
+              return json(409, { error: 'The dedicated browser may still be running. Close it and check again.' });
+            }
+            await writeBatch(directory, { ...batch, hold: null });
+          }
           finally { await releaseBrowser(); }
           return json(200, { resumed: true });
         } finally { await release(); }

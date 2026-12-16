@@ -11,7 +11,37 @@ import { validateTestSession } from './test-session.js';
 import { accountContext, dualBindingsReady } from './accounts.js';
 
 const execute = promisify(execFile);
-export async function windowsTaskStatus(root) {
+export function taskAllowsLocalWrites(task) {
+  return ['enabled', 'paused', 'not-installed'].includes(task.state) ||
+    (process.platform !== 'win32' && task.state === 'unknown');
+}
+
+export async function dedicatedBrowsersClosed(directory) {
+  if (process.platform !== 'win32') return false;
+  const roots = [path.join(directory, 'browser'), path.join(directory, 'accounts', 'sister', 'browser')];
+  try {
+    const query = `
+      $ErrorActionPreference = 'Stop'
+      $roots = $env:PROFILE_SCHEDULER_BROWSER_ROOTS.Split([char]10)
+      $browsers = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe'"
+      foreach ($browser in $browsers) {
+        if (!$browser.CommandLine) { 'unconfirmed'; exit }
+        $line = $browser.CommandLine.Replace('/', [char]92)
+        foreach ($root in $roots) {
+          if ($line.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'unconfirmed'; exit }
+        }
+      }
+      'closed'
+    `;
+    const { stdout } = await execute(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-Command', query], {
+      windowsHide: true, timeout: 8000, maxBuffer: 8192,
+      env: { ...process.env, PROFILE_SCHEDULER_BROWSER_ROOTS: roots.map(root => path.resolve(root)).join('\n') }
+    });
+    return stdout.trim() === 'closed';
+  } catch { return false; }
+}
+
+export async function windowsTaskStatus(root, { includeWorkspace = false } = {}) {
   if (process.platform !== 'win32') return { state: 'unknown' };
   try {
     const query = `
@@ -54,7 +84,11 @@ export async function windowsTaskStatus(root) {
       { windowsHide: true, timeout: 8000, maxBuffer: 8192 });
     const result = JSON.parse(stdout.trim());
     if (!['enabled', 'paused', 'not-installed', 'unknown'].includes(result.state)) throw new Error();
-    if (result.workspace && path.resolve(result.workspace).toLowerCase() !== path.resolve(root).toLowerCase()) return { state: 'unknown' };
+    if (['enabled', 'paused'].includes(result.state) &&
+        (typeof result.workspace !== 'string' || !path.isAbsolute(result.workspace))) return { state: 'unknown' };
+    if (result.workspace && path.resolve(result.workspace).toLowerCase() !== path.resolve(root).toLowerCase()) {
+      return { state: 'different-installation', ...(includeWorkspace ? { workspace: result.workspace } : {}) };
+    }
     return { state: result.state, running: result.running === true, marker: result.marker };
   } catch { return { state: 'unknown' }; }
 }
@@ -118,7 +152,14 @@ export async function operationStatus({ root, directory, now = Date.now(), taskS
   try {
     const state = await readJson(path.join(directory, 'state.json'), {});
     const pending = publicCycleStatus(await readJson(path.join(directory, 'pending-cycle.json'), null));
-    const budget = budgetStatus(await readJson(path.join(directory, 'budget.json'), null), now);
+    const savedBudget = await readJson(path.join(directory, 'budget.json'), null);
+    const budget = budgetStatus(savedBudget, now);
+    const failure = savedBudget?.attempts.at(-1);
+    const lastFailure = {
+      'unexpected-profile-origin': 'The profile redirected away from the expected site. Check the dedicated login and run supervised validation.',
+      'authentication-required': 'The dedicated browser needs sign-in or security verification.',
+      'access-restricted': 'The site restricted access. Check the shared hold and retry deadline.'
+    }[failure?.reason];
     const testSession = await readJson(path.join(directory, 'minute-test.json'), null);
     if (testSession) validateTestSession(testSession);
     if (!pending.pendingCycle && testSession?.lastAttemptAt) {
@@ -131,6 +172,7 @@ export async function operationStatus({ root, directory, now = Date.now(), taskS
     const metrics = historySummary ? await historySummary(now) : summarizeHistory(await readHistory(directory), now);
     return { enabled: config.enabled === true, readiness, scheduler, account, setup, localStateValid: true,
       lastOutcome: ['running', 'success', 'failed'].includes(state.status) ? state.status : 'never-run',
+      ...(failure?.outcome === 'failed' && lastFailure ? { lastFailure } : {}),
       pendingCycle: pending.pendingCycle, restorationRequired: pending.restorationRequired,
       ...budget, ...metrics };
   } catch {

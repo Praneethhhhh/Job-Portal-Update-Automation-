@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { readBatch } from '../src/batch.js';
 import { accountContext, acquireBrowserLock, verifyAccountIdentity } from '../src/accounts.js';
 import { launchAccountBrowser, lazyBrowserAdapter } from '../src/browser.js';
 import { runCycle } from '../src/cycle.js';
@@ -72,6 +73,18 @@ test('browser launches share one lock across slots and release it on launch fail
   } finally {
     await next.close();
   }
+});
+
+test('a hung browser close persists a hold and keeps the browser lock', async t => {
+  const local = await fs.mkdtemp(path.join(os.tmpdir(), 'scheduler-browser-hung-'));
+  t.after(() => fs.rm(local, { recursive: true, force: true }));
+  const primary = accountContext(local, {});
+  const session = await launchAccountBrowser(primary, { closeTimeoutMs: 20 }, async () => ({
+    close: () => new Promise(() => {})
+  }));
+  await assert.rejects(session.close(), { code: 'browser-close-unconfirmed' });
+  assert.equal((await readBatch(local)).hold.reason, 'browser-close-unconfirmed');
+  await assert.rejects(acquireBrowserLock(local), { code: 'EEXIST' });
 });
 
 test('a busy browser in the other slot does not consume an attempt', async t => {

@@ -6,7 +6,7 @@ import { acquireControlLock, readJson, writeJson } from './core.js';
 const slots = ['primary', 'sister'];
 const states = ['pending', 'reserved', 'completed', 'restored-only', 'failed', 'skipped', 'attention'];
 const holdReasons = ['access-restricted', 'browser-close-unconfirmed'];
-const validTime = value => Number.isSafeInteger(value) && value >= 0;
+const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 const file = directory => path.join(directory, 'batch.json');
 
 export function validateBatch(batch) {
@@ -24,6 +24,7 @@ function validBatchWindow(window) {
   if (typeof window?.id !== 'string' || !window.id || !validTime(window.startedAt) || !validTime(window.nextAt)) return false;
   const interval = window.nextAt - window.startedAt;
   if (interval < 300000 || interval > 7500000 || interval % 1000 !== 0) return false;
+  if (window.firstSlot !== undefined && (window.firstSlot !== 'sister' || !window.members?.sister)) return false;
   if (!window.members?.primary || typeof window.members !== 'object' || Array.isArray(window.members)) return false;
   return Object.entries(window.members).every(([slot, member]) =>
     slots.includes(slot) && states.includes(member?.state) &&
@@ -73,11 +74,14 @@ export function openBatch(batch, { now, sessionAt, includeSister, migrationNotBe
     return newSession ? { ...batch, consumedSessionAt: sessionAt } : batch;
   }
   if (now < migrationNotBefore) return batch;
+  const sisterMissedTurn = includeSister && window?.members.sister?.state === 'pending' &&
+    window.members.primary.state !== 'pending';
   return validateBatch({
     ...batch,
     consumedSessionAt: newSession ? sessionAt : batch.consumedSessionAt,
     window: {
       id: randomUUID(), startedAt: now, nextAt: now + intervalMs(),
+      ...(sisterMissedTurn ? { firstSlot: 'sister' } : {}),
       members: { primary: { state: 'pending' }, ...(includeSister ? { sister: { state: 'pending' } } : {}) }
     }
   });

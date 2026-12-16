@@ -174,6 +174,23 @@ test('visible Chrome can complete both mock saves while minimized', { skip: proc
   } finally { await session.detach(); }
 }));
 
+test('a navigation timeout on a fresh blank tab is retryable without writing', async () => fixture({}, async ({ page, directory, adapter, model }) => {
+  page.goto = async () => { throw Object.assign(new Error('Navigation did not commit'), { name: 'TimeoutError' }); };
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'profile-navigation-timeout');
+  assert.equal(result.retryable, true);
+  assert.deepEqual(model.saves, []);
+}));
+
+test('Save cancels if another field changes as the click starts', async () => fixture({}, async ({ page, directory, adapter, model }) => {
+  await page.addInitScript(() => document.addEventListener('mousedown', event => {
+    if (event.target.closest('.save')) document.querySelector('#salary').value = '900';
+  }, { capture: true }));
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'editor-changed-before-save');
+  assert.deepEqual(model.saves, []);
+}));
+
 test('redirect to another origin stops before reading or saving the profile', async () => fixture({}, async ({ directory, adapter, model, page }) => {
   await page.route(config.profileUrl, route => route.fulfill({ status: 302, headers: { location: 'https://other.test/profile' } }));
   await page.route('https://other.test/**', route => route.fulfill({ body: 'Other page' }));

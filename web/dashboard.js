@@ -3,7 +3,7 @@ const accessKey = location.hash.slice(1);
 function request(url, options = {}) {
   const headers = new Headers(options.headers);
   if (accessKey) headers.set('Authorization', `Bearer ${accessKey}`);
-  return fetch(url, { ...options, headers });
+  return fetch(url, { signal: AbortSignal.timeout(12000), ...options, headers });
 }
 const time = value => value ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Calcutta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(value)) : 'No record yet';
 const budgetLabels = { ready: 'Ready for an eligible attempt', completed: 'Window completed', 'retry-wait': 'Waiting before the single retry', 'retry-ready': 'Single retry eligible', exhausted: 'Two attempts used · waiting for next window', 'manual-attention': 'Stopped · manual attention required' };
@@ -12,6 +12,7 @@ let activityLoading = false, pageIndex = 0, nextCursor = null;
 let cursors = [null];
 let selectedAccount = 'primary';
 let activityGeneration = 0;
+let displayedActivityRevision;
 function showError(message) { $('error').textContent = message; $('error').hidden = !message; }
 function renderScheduleRange() {
   const input = $('schedule-minutes');
@@ -21,6 +22,13 @@ function renderScheduleRange() {
     : 'Choose a whole number from 5 to 120 minutes.';
   $('save-schedule').disabled = busy || !state || !input.validity.valid || minutes === state.scheduleTargetMinutes;
 }
+function accountNeedsAttention(status, slot, account) {
+  if (!account.readiness.ready || account.restorationRequired) return true;
+  if (status.batchStates?.[slot] !== 'attention') return false;
+  const verifiedSinceBatchOpened = account.lastOutcome === 'success' &&
+    Date.parse(account.lastCompletedAt) > Date.parse(status.batchStartedAt);
+  return !verifiedSinceBatchOpened;
+}
 function renderAccounts(status) {
   const overview = $('account-overview');
   overview.hidden = !status.accounts?.sister;
@@ -28,8 +36,7 @@ function renderAccounts(status) {
   const cards = Object.entries(status.accounts).map(([slot, account]) => {
     const card = Object.assign(document.createElement('article'), { className: 'account-card' });
     const title = Object.assign(document.createElement('h3'), { textContent: `${status.accountLabels[slot]}’s dashboard` });
-    const batch = status.batchStates?.[slot];
-    const readiness = batch === 'attention' || !account.readiness.ready ? 'Needs attention' : 'Ready';
+    const readiness = accountNeedsAttention(status, slot, account) ? 'Needs attention' : 'Ready';
     const result = { running: 'Attempt in progress', success: 'Original name restored', failed: 'Last attempt failed' }[account.lastOutcome];
     const badge = Object.assign(document.createElement('span'), { className: `account-badge${readiness === 'Ready' ? ' ready' : ''}`, textContent: readiness });
     const heading = Object.assign(document.createElement('div'), { className: 'account-heading' });
@@ -72,10 +79,13 @@ function render(status) {
   $('account-select').value = selectedAccount;
   const selected = status.accounts?.[selectedAccount] ?? status;
   const data = { ...selected, enabled: status.enabled, scheduler: status.scheduler };
-  const ready = Object.values(status.accounts ?? { primary: status }).some(account => account.readiness.ready);
+  const accounts = Object.entries(status.accounts ?? { primary: status });
+  const needsAttention = accounts.some(([slot, account]) => accountNeedsAttention(status, slot, account));
+  const ready = accounts.some(([slot, account]) => !accountNeedsAttention(status, slot, account));
+  const selectedNeedsAttention = accountNeedsAttention(status, selectedAccount, selected);
   $('account-batch-state').textContent = ({
     pending: 'Waiting for its turn', reserved: 'Attempt reserved', completed: 'Batch update completed', failed: 'Batch attempt failed',
-    attention: 'Needs attention', skipped: 'Skipped in this batch', 'restored-only': 'Recovery checked; no completed update'
+    attention: selectedNeedsAttention ? 'Needs attention' : 'Account revalidated after this batch', skipped: 'Skipped in this batch', 'restored-only': 'Recovery checked; no completed update'
   })[status.batchStates?.[selectedAccount]] ?? '';
   $('shared-hold').hidden = !status.hold;
   $('hold-details').textContent = status.hold?.reason === 'browser-close-unconfirmed'
@@ -86,8 +96,8 @@ function render(status) {
   $('activation').setAttribute('aria-checked', String(data.enabled));
   $('activation').disabled = busy;
   $('activation-label').textContent = data.enabled ? 'On' : 'Off';
-  $('workflow-title').textContent = data.enabled ? ready ? 'Your workflow is On' : 'Workflow needs attention' : 'Your workflow is Off';
-  $('workflow-description').textContent = !data.readiness.ready ? data.readiness.reason : data.enabled ? 'Eligible attempts can run while this computer is awake and signed in.' : 'Ready when you are. Turn On to allow eligible scheduled attempts.';
+  $('workflow-title').textContent = data.enabled ? needsAttention ? 'Workflow needs attention' : 'Your workflow is On' : 'Your workflow is Off';
+  $('workflow-description').textContent = !data.readiness.ready ? data.readiness.reason : selectedNeedsAttention ? (data.lastFailure ?? 'This account needs review before its next attempt.') : data.enabled ? 'Eligible attempts can run while this computer is awake and signed in.' : 'Ready when you are. Turn On to allow eligible scheduled attempts.';
   $('last-outcome').textContent = { running: 'Attempt in progress', success: 'Original name verified restored', failed: 'Attempt failed · inspect recovery and recent activity', 'never-run': 'No runs yet' }[data.lastOutcome] ?? 'Unavailable';
   $('account-session').textContent = data.account?.sessionSaved ? `Saved ${data.account.browser} session found` : 'Not connected · run npm run login';
   const requiredCheck = data.setup?.requiredDryRun;
@@ -98,18 +108,21 @@ function render(status) {
   for (const [id, key] of [['completed-today','completedToday'],['completed-total','completedTotal'],['failed-today','failedToday'],['failed-total','failedTotal']]) $(id).textContent = data[key] ?? '—';
   $('attempts').replaceChildren(document.createTextNode(data.attemptsUsed ?? '—'), Object.assign(document.createElement('small'), { textContent: ' / 2 attempts' }));
   $('budget-state').textContent = budgetLabels[data.budgetState] ?? 'Local state unavailable';
+  const heartbeatAge = Date.now() - Date.parse(status.worker?.at);
+  const staleHeartbeat = data.scheduler.running && heartbeatAge > 180000;
   $('scheduler').textContent = { enabled: data.scheduler.running ? 'Enabled · runner active' : 'Enabled · runner stopped', paused: 'Paused in Windows', 'not-installed': 'Not installed', unknown: 'Unknown' }[data.scheduler.state] ?? 'Unknown';
   $('scheduler-note').textContent = data.scheduler.state === 'not-installed' ? 'Install after completing supervised validation.' :
     data.scheduler.marker && data.scheduler.marker !== 'enabled' ? 'Sign-in and wake task needs attention.' :
     data.scheduler.state === 'unknown' ? 'Windows scheduler status could not be read.' :
+    staleHeartbeat ? `The worker has not checked in since ${time(status.worker.at)}. Check for a long-running browser attempt or a stalled worker.` :
     data.scheduler.running && status.worker ? `${status.worker.message} Last check: ${time(status.worker.at)}.` :
       'Independent of this dashboard page.';
-  const workerNext = Date.now() - Date.parse(status.worker?.at) < 120000 &&
+  const workerNext = heartbeatAge < 120000 &&
     Date.parse(status.worker?.nextAt) > Date.now() ? status.worker.nextAt : null;
   const nextBatch = Date.parse(status.nextBatchAt) > Date.now() ? status.nextBatchAt : null;
   $('next-label').textContent = !workerNext && nextBatch ? 'Next scheduled batch' : 'Next eligible attempt';
   $('next-eligible').textContent = status.hold ? 'Paused by shared hold' : !data.enabled ? 'Paused by workflow switch' :
-    !ready ? 'Paused until setup is verified' :
+    !ready ? 'Waiting for account checks' :
     data.scheduler.state !== 'enabled' || !data.scheduler.running ? 'Waiting for Windows scheduler' :
     workerNext ? time(workerNext) : nextBatch ? time(nextBatch) : status.nextBatchAt ? 'Checking next window' :
       data.nextEligibleAt && Date.parse(data.nextEligibleAt) > Date.now() ? time(data.nextEligibleAt) : 'Eligible now';
@@ -139,6 +152,7 @@ function renderActivity(records) {
 }
 function resetActivity() {
   activityGeneration++;
+  displayedActivityRevision = undefined;
   activityLoading = false;
   pageIndex = 0;
   nextCursor = null;
@@ -151,6 +165,7 @@ function resetActivity() {
 async function loadActivity(cursor, index) {
   if (activityLoading) return;
   const generation = activityGeneration;
+  const revision = state?.accounts?.[selectedAccount]?.activityRevision;
   activityLoading = true;
   $('account-select').disabled = true;
   $('activity-error').hidden = true;
@@ -162,7 +177,10 @@ async function loadActivity(cursor, index) {
     if (!response.ok) throw new Error();
     const { records, next } = await response.json();
     if (generation !== activityGeneration) return;
-    if (index === 0 && cursor === null) cursors = [null];
+    if (index === 0 && cursor === null) {
+      cursors = [null];
+      displayedActivityRevision = revision;
+    }
     cursors[index] = cursor;
     pageIndex = index;
     nextCursor = next;
@@ -186,17 +204,25 @@ async function refresh() {
   loading = true;
   try {
     const response = await request('/api/status', { cache: 'no-store' });
-    if (response.status === 401) {
-      showError('Open the private dashboard link printed by npm run dashboard.');
-      $('activation').disabled = true;
+    if ([401, 409].includes(response.status)) {
+      const { error } = await response.json();
+      state = null;
+      resetActivity();
+      $('account-overview').hidden = true;
+      $('selected-totals').hidden = true;
+      $('activation').disabled = $('save-schedule').disabled = $('resume').disabled = true;
+      $('workflow-title').textContent = 'Live dashboard unavailable';
+      $('workflow-description').textContent = error;
+      $('last-refreshed').textContent = 'Live data unavailable';
+      showError(error);
       return;
     }
     if (!response.ok) throw new Error();
     const data = await response.json();
-    const previousAccount = selectedAccount;
-    const activityChanged = !state || state.accounts?.[selectedAccount]?.activityRevision !== data.accounts?.[selectedAccount]?.activityRevision;
+    const firstLoad = !state;
     showError(''); render(data);
-    if (pageIndex === 0 && (activityChanged || previousAccount !== selectedAccount)) void loadActivity(null, 0);
+    const revision = data.accounts?.[selectedAccount]?.activityRevision;
+    if (pageIndex === 0 && (firstLoad || displayedActivityRevision !== revision)) void loadActivity(null, 0);
   } catch {
     showError('Cannot reach the local dashboard. Check that npm run dashboard is running, then refresh.');
     $('activation').disabled = true;

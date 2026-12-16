@@ -5,10 +5,11 @@ import { accountContext, parseAccountFlag } from './accounts.js';
 import { acquireControlLock, acquireLock, readJson, validate } from './core.js';
 import { configurationId } from './verification.js';
 import { publicCycleStatus, runCycle } from './cycle.js';
+import { readBatch } from './batch.js';
 import { budgetStatus } from './budget.js';
 import { readHistory, summarizeHistory } from './history.js';
 import { createBrowserAdapter, launchAccountBrowser, lazyBrowserAdapter } from './browser.js';
-import { operationStatus } from './operation.js';
+import { operationStatus, taskAllowsLocalWrites, windowsTaskStatus } from './operation.js';
 import { inspectControls } from './inspection.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -37,6 +38,8 @@ try {
     if (!['login', 'inspect', 'dry-run', 'save', 'recover'].includes(command)) throw new Error('Unknown command');
     const config = account.config;
     if (['login', 'inspect'].includes(command)) {
+      if (flags.includes('--open-editor')) throw new Error('Open the editor manually in the inspector');
+      if (command === 'inspect' && (await readBatch(shared)).hold) throw new Error('The shared hold is active');
       if (new URL(config.profileUrl).origin !== 'https://www.naukri.com') throw new Error('Invalid profile origin');
       if (!['chrome', 'msedge'].includes(config.browserChannel ?? 'msedge')) throw new Error('Invalid browser');
       release = await acquireLock(local);
@@ -48,11 +51,13 @@ try {
       const page = context.pages()[0] ?? await context.newPage();
       page.setDefaultTimeout(config.timeoutMs ?? 30000);
       await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
+      if (command === 'inspect' && new URL(page.url()).origin !== new URL(config.profileUrl).origin) {
+        throw new Error('Unexpected profile origin');
+      }
       if (command === 'inspect' && flags.includes('--report')) {
         // Hydrated profile controls may arrive after the initial document.
         await page.locator('button, [class*="edit" i]').first().waitFor({ state: 'visible', timeout: config.timeoutMs });
-        const targetIndex = flags.indexOf('--open-editor');
-        console.log(JSON.stringify(await inspectControls(page, targetIndex < 0 ? undefined : flags[targetIndex + 1]), null, 2));
+        console.log(JSON.stringify(await inspectControls(page), null, 2));
         if (flags.includes('--keep-open')) {
           console.log('Read-only inspection complete. This Chrome window will stay open until you close it. No profile fields have been changed.');
           await new Promise(resolve => context.once('close', resolve));
@@ -80,6 +85,7 @@ try {
           console.log(JSON.stringify(await adapter.dryRun()));
         } else {
           const authorize = async () => {
+            if (!taskAllowsLocalWrites(await windowsTaskStatus(root))) return false;
             const latest = accountContext(shared, await readConfig(), slot);
             return latest.included && latest.identityRequired === account.identityRequired &&
               latest.dualEnabled === account.dualEnabled &&

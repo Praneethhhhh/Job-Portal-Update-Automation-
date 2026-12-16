@@ -96,6 +96,20 @@ test('Off blocks attempts and recovery without reserving budget or touching brow
   assert.ok(await readJson(path.join(directory, 'pending-cycle.json')));
 }));
 
+test('history cache follows durable appends and detects a replaced journal', async () => fixture(async directory => {
+  const file = path.join(directory, 'history.jsonl');
+  const row = { eventId: 'one', cycleId: 'one', outcome: 'cycle-completed', at: '2026-11-22T18:31:00Z' };
+  await recordHistory(directory, row);
+  assert.deepEqual((await readHistory(directory)).map(event => event.eventId), ['one']);
+  const ids = new Set(['one']);
+  await recordHistory(directory, { ...row, eventId: 'two' }, ids);
+  assert.deepEqual((await readHistory(directory)).map(event => event.eventId), ['one', 'two']);
+  const backup = path.join(directory, 'history-old.jsonl');
+  await fs.rename(file, backup);
+  await fs.writeFile(file, '{broken');
+  await assert.rejects(readHistory(directory), /corrupt/);
+}));
+
 test('history deduplicates IDs, uses IST days and fails closed on corrupt records', async () => fixture(async directory => {
   const row = { eventId: 'one', cycleId: 'one', outcome: 'cycle-completed', at: '2026-11-22T18:31:00Z' };
   await recordHistory(directory, row);

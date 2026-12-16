@@ -243,6 +243,7 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
     const retryable = error instanceof WorkflowError && (error.retryable || editorChangedBeforeSave(reason));
     budget.blocked = !retryable;
     attempt.reason = reason;
+    if (reason === 'access-restricted' && Number.isSafeInteger(error.retryAt)) attempt.retryAt = error.retryAt;
     if (stoppedBeforeSave) attempt.stoppedBeforeSave = true;
     await writeJson(budgetFile, budget);
     await event(attempt.action === 'recovery' ? 'recovery-failed' : 'cycle-failed', `${attempt.id}:failed`, reason);
@@ -251,7 +252,7 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
     await writeJson(stateFile, { ...state, status: 'failed', lastError: stoppedBeforeSave
       ? 'Editor changed before submission. No save was sent.'
       : 'Cycle interrupted; inspect pending recovery before another cycle' });
-    return { outcome: 'failed', reason, retryable, ...budgetStatus(budget, currentTime()) };
+    return { outcome: 'failed', reason, retryable, retryAt: attempt.retryAt, ...budgetStatus(budget, currentTime()) };
   } finally {
     try {
       await releaseReservation?.();

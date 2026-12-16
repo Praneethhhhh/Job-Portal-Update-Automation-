@@ -1,3 +1,4 @@
+import { taskAllowsLocalWrites, windowsTaskStatus } from './operation.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireControlLock, readJson } from './core.js';
@@ -12,6 +13,7 @@ const directory = path.join(root, '.local');
 const file = path.join(root, 'config.local.json');
 let adapter;
 try {
+  if (!taskAllowsLocalWrites(await windowsTaskStatus(root))) throw new Error('Windows scheduler ownership could not be confirmed');
   if (process.argv.slice(2).join(' ') !== '--confirmed') throw new Error('Confirmation required');
   const initial = await readJson(file);
   requirePrimaryOnly(initial);

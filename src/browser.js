@@ -23,11 +23,13 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
     restricted = true;
     if (!value) return;
     const deadline = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : Date.parse(value);
-    if (Number.isSafeInteger(deadline)) retryAt = Math.max(retryAt ?? 0, deadline);
+    if (Number.isSafeInteger(deadline) && Number.isFinite(new Date(deadline).getTime())) retryAt = Math.max(retryAt ?? 0, deadline);
   });
   async function rejectRestriction() {
-    try { if (account) await holdBatch(account.local, 'access-restricted', retryAt); }
-    finally { throw new WorkflowError('access-restricted'); }
+    const error = new WorkflowError('access-restricted');
+    error.retryAt = retryAt;
+    try { if (account) await holdBatch(account.local, error.code, retryAt); }
+    finally { throw error; }
   }
   async function challenge() {
     if (restricted) await rejectRestriction();
@@ -49,7 +51,7 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
   async function guarded(operation) {
     try { return await operation(); }
     catch (error) {
-      if (restricted) await rejectRestriction();
+      if (restricted && error?.code !== 'access-restricted') await rejectRestriction();
       if (error instanceof WorkflowError) throw error;
       // Navigation and clicks can fail because authentication changed underneath
       // them. Never turn those interruptions into transient automatic retries.
@@ -63,7 +65,17 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
     }
   }
   async function navigate() {
-    const response = await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
+    let response;
+    const initialUrl = page.url();
+    try {
+      response = await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
+    } catch (error) {
+      // A timeout on a fresh blank tab has no committed foreign document.
+      if (error?.name === 'TimeoutError' && initialUrl === 'about:blank' && page.url() === initialUrl) {
+        throw new WorkflowError('profile-navigation-timeout', true);
+      }
+      throw error;
+    }
     if (restricted || [403, 429].includes(response?.status())) await rejectRestriction();
     if (response?.status() >= 500) throw new WorkflowError('site-unavailable', true);
   }
@@ -124,6 +136,52 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
         selected: e.tagName === 'SELECT' ? Array.from(e.selectedOptions).map(o => o.value) : undefined
       })), s.name);
   }
+  async function clickVerifiedSave(modal, save, before, next) {
+    const editorElement = await modal.elementHandle();
+    try {
+      const button = await save.elementHandle();
+      try {
+        // Validate on the trusted click itself. Playwright can wait for the
+        // button to become actionable after the last asynchronous check.
+        const guard = await button.evaluateHandle((target, { editorElement, nameSelector, before, next }) => {
+          let result = 'unobserved';
+          const verify = event => {
+            if (!event.composedPath().includes(target)) return;
+            const names = editorElement.querySelectorAll(nameSelector);
+            const fields = [...editorElement.querySelectorAll('input, textarea, select, [contenteditable="true"]')]
+              .filter(e => !e.matches(nameSelector)).map(e => ({
+                tag: e.tagName, id: e.id, name: e.getAttribute('name'), type: e.getAttribute('type'),
+                value: e.isContentEditable ? e.textContent : e.value, checked: e.checked,
+                selected: e.tagName === 'SELECT' ? Array.from(e.selectedOptions).map(o => o.value) : undefined
+              }));
+            result = editorElement.isConnected && editorElement.contains(target) && names.length === 1 &&
+              names[0].value === next && names[0].checkValidity() && JSON.stringify(fields) === before
+              ? 'allowed' : 'blocked';
+            if (result === 'blocked') {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          };
+          window.addEventListener('click', verify, true);
+          return { result: () => result, remove: () => window.removeEventListener('click', verify, true) };
+        }, { editorElement, nameSelector: s.name, before, next });
+        try {
+          await button.click();
+          const result = await guard.evaluate(g => g.result());
+          if (result === 'blocked') throw new WorkflowError('editor-changed-before-save');
+          if (result !== 'allowed') throw new WorkflowError('save-unconfirmed', true);
+        } finally {
+          // The click may navigate away and destroy this execution context.
+          await guard.evaluate(g => g.remove()).catch(() => {});
+          await guard.dispose();
+        }
+      } finally {
+        await button.dispose();
+      }
+    } finally {
+      await editorElement.dispose();
+    }
+  }
   return {
     async bindIdentity() {
       return guarded(async () => {
@@ -166,7 +224,7 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
           await unique(title(modal));
           if (await name.inputValue() !== next || JSON.stringify(await otherFields(modal)) !== before) throw new WorkflowError('editor-changed-before-save');
           await challenge();
-          await save.click();
+          await clickVerifiedSave(modal, save, before, next);
           await pause(postSaveDelayMs);
           await modal.waitFor({ state: 'hidden' });
           await challenge();
@@ -183,7 +241,7 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
         if (await name.inputValue() !== next || JSON.stringify(await otherFields(modal)) !== before) throw new WorkflowError('editor-changed-before-save');
         const submittedAt = Date.now();
         await challenge();
-        await save.click();
+        await clickVerifiedSave(modal, save, before, next);
         try {
           if (s.success) await page.locator(s.success).waitFor({ state: 'visible' });
           else if (discoverSuccess) {
@@ -229,21 +287,31 @@ export async function launchAccountBrowser(account, options, launch = launchPers
   return launchLockedBrowser(account, options, launch, await acquireBrowserLock(account.local));
 }
 
-async function launchLockedBrowser(account, options, launch, release) {
+async function launchLockedBrowser(account, { closeTimeoutMs = 30000, ...options }, launch, release) {
   let context;
   try {
-    context = await launch(account.browserDirectory, { ...options, channel: account.config.browserChannel ?? 'msedge' });
+    if ((await readBatch(account.local)).hold?.reason === 'browser-close-unconfirmed') {
+      throw new WorkflowError('browser-close-unconfirmed');
+    }
+    context = await launch(account.browserDirectory, { ...options, channel: account.config.browserChannel ?? 'msedge', chromiumSandbox: true });
   } catch (error) {
     await release();
     throw error;
   }
   let closing;
   return { context, close: () => closing ??= (async () => {
-    try { await context.close(); }
-    catch {
+    const timer = new AbortController();
+    try {
+      await Promise.race([
+        context.close(),
+        pauseFor(closeTimeoutMs, undefined, { signal: timer.signal }).then(() => {
+          throw new WorkflowError('browser-close-unconfirmed');
+        })
+      ]);
+    } catch {
       try { await holdBatch(account.local, 'browser-close-unconfirmed'); }
       finally { throw new WorkflowError('browser-close-unconfirmed'); }
-    }
+    } finally { timer.abort(); }
     await release();
   })() };
 }

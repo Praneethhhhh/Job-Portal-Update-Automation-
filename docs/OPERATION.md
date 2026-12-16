@@ -46,6 +46,10 @@ The generated tasks use sign-in and wake signals, with an unlock trigger and fiv
 
 The worker compares the current time against the saved deadline about every 15 seconds. It checks Windows Task Scheduler status about once a minute while waiting and again before reserving a new attempt. Chrome opens only for an eligible attempt. A fresh sign-in or wake can start one cycle after a completed cycle. Subsequent scheduled cycles use a delay chosen uniformly from 25 to 35 minutes at whole-second precision, saved at reservation so polling and restarting the worker preserve the selected deadline. Previously saved 35–45 minute intervals remain valid until the next cycle. Pending recovery takes priority and the single retry waits at least 60 seconds after a recorded transient failure. The browser closes before the workflow lock is released.
 
+When the first account finishes its turn and the second is still pending at window rollover, the second account goes first in the next window. Normal windows still start with the primary account.
+
+If a worker iteration stalls for twelve minutes and can still persist a shared hold, it exits with its reservation and recovery journal intact. Confirm the dedicated browser has exited before clearing the hold. A Windows or hardware freeze can prevent the worker from persisting the hold and requires manual inspection.
+
 Managed workers block new reservations if Windows task status is unknown and exit after seeing paused or removed state. A new invocation reclaims a lock when the operating system confirms its owner PID is gone. Locks with unreadable ownership or a PID still in use require inspection. The dashboard identifies an enabled task whose runner is stopped. After a minute test, the cooldown blocks new updates while pending restoration can proceed under the regular attempt budget.
 
 ## Manual release checks still required

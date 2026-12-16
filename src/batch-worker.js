@@ -35,7 +35,7 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
         : 0));
     for (const row of accounts) {
       const member = batch.window?.members[row.slot];
-      if (!member) continue;
+      if (!member || member.state === 'attention') continue;
       const budget = row.budget;
       if (budget?.batchId !== batch.window.id) {
         if (member.state === 'reserved') batch.window.members[row.slot] = { state: 'attention' };
@@ -45,7 +45,7 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
       const finishedAt = Date.parse(attempt.finishedAt ?? attempt.failedAt);
       if (Number.isFinite(finishedAt)) batch.nextAttemptAt = Math.max(batch.nextAttemptAt ?? 0, finishedAt + 60000);
       if (attempt.reason === 'access-restricted') {
-        if (member.state === 'reserved' || member.state === 'pending') batch.hold = { reason: 'access-restricted', at: now };
+        if (member.state === 'reserved' || member.state === 'pending') batch.hold = { reason: 'access-restricted', at: now, ...(attempt.retryAt > now ? { retryAt: attempt.retryAt } : {}) };
         batch.window.members[row.slot] = { state: 'attention' };
       } else if (budget.closed) {
         batch.window.members[row.slot] = { state: attempt.updateCompleted === false ? 'restored-only' : 'completed' };
@@ -73,6 +73,7 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
   }
 
   const window = batch.window;
+  if (window.firstSlot === 'sister') candidates.reverse();
   async function update(slot, member, hold, finishedAt) {
     const release = await acquireControlLock(directory);
     try {
@@ -94,7 +95,8 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
         return await runCycle({ directory: account.directory, shared: directory, now, reconcileOnly: true });
       } catch (error) {
         if (error.code === 'EEXIST') return { outcome: 'skipped', reason: 'already-running' };
-        throw error;
+        await update(slot, { state: 'attention' }, undefined, now);
+        return { outcome: 'failed', reason: 'attempt-state-reconciliation', account: slot };
       }
     }
     if (!account.included) { await update(slot, { state: 'skipped' }); continue; }
@@ -166,7 +168,9 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
     const savedBudget = await readJson(path.join(account.directory, 'budget.json'));
     const lastAttempt = savedBudget.attempts.at(-1);
     const finishedAt = Math.max(Date.parse(lastAttempt.finishedAt ?? lastAttempt.failedAt), now + Date.now() - attemptClock);
-    const hold = result.reason === 'access-restricted' ? { reason: result.reason, at: now } : undefined;
+    const hold = result.reason === 'access-restricted'
+      ? { reason: result.reason, at: now, ...(result.retryAt > now ? { retryAt: result.retryAt } : {}) }
+      : undefined;
     if (result.outcome === 'restored') {
       await update(slot, { state: lastAttempt.updateCompleted === false ? 'restored-only' : 'completed' }, undefined, finishedAt);
     }
@@ -174,7 +178,8 @@ export async function runBatchTick({ directory, config, readConfig, createAdapte
     else await update(slot, { state: 'reserved', attemptId: lastAttempt.id }, undefined, finishedAt);
     return { ...result, account: slot };
   }
-  return { outcome: 'skipped', reason: 'batch-waiting' };
+  return { outcome: 'skipped', reason: 'batch-waiting',
+    nextEligibleAt: new Date(window.nextAt).toISOString() };
 }
 
 function recordBatchCompletion(batch) {

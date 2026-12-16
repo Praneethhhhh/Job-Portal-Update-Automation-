@@ -589,6 +589,54 @@ test('a paused/unknown scheduler at reservation prevents a new attempt', async (
   assert.equal(await readJson(path.join(directory, 'budget.json'), null), null);
 }));
 
+test('a dashboard from another installation does not serve stale data or accept controls', async () => fixture(async ({ root, directory, configFile }) => {
+  const dashboard = await startDashboard({
+    root, directory, port: 0, accessKey: null,
+    taskStatus: async () => ({ state: 'different-installation' })
+  });
+  try {
+    for (const route of ['/api/status', '/api/activity', '/api/activation', '/api/schedule', '/api/resume']) {
+      const result = await request(dashboard.url + route, { method: ['/api/status', '/api/activity'].includes(route) ? 'GET' : 'POST' });
+      assert.equal(result.status, 409);
+      assert.match(result.data.error, /different installation/);
+    }
+    assert.equal((await readJson(configFile)).enabled, false);
+  } finally { await dashboard.close(); }
+}));
+
+test('dashboard preserves a browser-close hold until the browser exit can be confirmed', async () => fixture(async ({ root, directory }) => {
+  const batch = await readBatch(directory);
+  batch.hold = { reason: 'browser-close-unconfirmed', at: start };
+  await writeBatch(directory, batch);
+  let closed = false;
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null, browsersClosed: async () => closed });
+  try {
+    const { data } = await request(dashboard.url + '/api/status');
+    const resume = () => request(dashboard.url + '/api/resume', {
+      method: 'POST', headers: { Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': data.token },
+      body: JSON.stringify({ confirmed: true, holdAt: start })
+    });
+    assert.equal((await resume()).status, 409);
+    assert.deepEqual((await readBatch(directory)).hold, batch.hold);
+    closed = true;
+    assert.equal((await resume()).status, 200);
+    assert.equal((await readBatch(directory)).hold, null);
+  } finally { await dashboard.close(); }
+}));
+
+test('dashboard rejects mutations when Windows task ownership is unknown', { skip: process.platform !== 'win32' }, async () => fixture(async ({ root, directory, configFile }) => {
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus: async () => ({ state: 'unknown' }), accessKey: null });
+  try {
+    const { data } = await request(dashboard.url + '/api/status');
+    const result = await request(dashboard.url + '/api/activation', {
+      method: 'POST', headers: { Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': data.token },
+      body: JSON.stringify({ enabled: true })
+    });
+    assert.equal(result.status, 409);
+    assert.equal((await readJson(configFile)).enabled, false);
+  } finally { await dashboard.close(); }
+}));
+
 test('dashboard protects Host, Origin and CSRF, validates payloads, and keeps private values out of status', async () => fixture(async ({ root, directory, saveConfig, configFile }) => {
   await saveConfig({ privateValue: 'do-not-display', enabled: true });
   await writeJson(path.join(directory, 'pending-cycle.json'), createCycle('Private Name'));
@@ -677,6 +725,45 @@ test('activity returns bounded pages and keeps the next cursor stable across app
     assert.equal((await request(`${dashboard.url}/api/status`)).data.completedTotal, 46);
     assert.equal((await request(`${dashboard.url}/api/activity?before=1`)).status, 400);
   } finally { await dashboard.close(); }
+}));
+
+test('dashboard refresh catches a history revision received during an activity load', async () => fixture(async ({ root, directory }) => {
+  const journal = path.join(directory, 'history.jsonl');
+  await fs.writeFile(journal, activityFixture(1));
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null });
+  let browser;
+  let releaseFirst;
+  const resumeFirst = new Promise(resolve => { releaseFirst = resolve; });
+  try {
+    browser = await chromium.launch({ channel: 'msedge', headless: true });
+    const page = await browser.newPage();
+    await page.clock.install();
+    let captured;
+    const firstSnapshot = new Promise(resolve => { captured = resolve; });
+    await page.route('**/api/activity', async route => {
+      const response = await request(dashboard.url + '/api/activity');
+      captured(response);
+      await resumeFirst;
+      await route.fulfill({ status: response.status, json: response.data });
+    }, { times: 1 });
+    await page.goto(dashboard.url);
+    const snapshot = await firstSnapshot;
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.data.records.length, 1);
+    await fs.writeFile(journal, activityFixture(2));
+    const changed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/status');
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await changed;
+    await page.waitForFunction(() => document.querySelector('#completed-total').textContent.trim() === '2');
+    releaseFirst();
+    await page.waitForFunction(() => !document.querySelector('#account-select').disabled);
+    await page.clock.runFor(15000);
+    await page.waitForFunction(() => document.querySelectorAll('#activity tr').length === 2);
+  } finally {
+    releaseFirst();
+    await browser?.close();
+    await dashboard.close();
+  }
 }));
 
 test('dashboard browser renders offline, persists On/Off, and fits desktop and mobile', async () => fixture(async ({ root, directory, configFile, saveConfig }) => {

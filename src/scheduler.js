@@ -1,12 +1,31 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomInt } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { acquireLock, readJson, validate, validScheduleTarget } from './core.js';
 import { runCycle } from './cycle.js';
 import { configurationId } from './verification.js';
 import { automationReadiness } from './operation.js';
 import { readBatch } from './batch.js';
 import { runBatchTick } from './batch-worker.js';
+
+export async function awaitScheduledTick(tick, persistHold, timeoutMs = 12 * 60000) {
+  const deadline = new AbortController();
+  try {
+    const result = await Promise.race([tick, wait(timeoutMs, null, { signal: deadline.signal })]);
+    if (result !== null) return result;
+    try {
+      await persistHold();
+    } catch (error) {
+      // Retain the runner lock if the hold could not be made durable.
+      await tick.catch(() => {});
+      throw error;
+    }
+    return null;
+  } finally {
+    deadline.abort();
+  }
+}
 
 export async function runScheduledTick({ root, directory, createAdapter, now = Date.now(), canRun = async () => true,
   intervalMs }) {

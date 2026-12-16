@@ -46,6 +46,8 @@ Keep the checkout at a stable path once you install the Windows tasks. Their act
 
 ## 2. Connect your browser and configure the editor
 
+On Windows, run `.\scripts\protect-project.ps1` before signing in so the saved browser profile inherits private permissions.
+
 Open `config.local.json`. Set `enabled` to `false` during setup, choose `chrome` or `msedge` for `browserChannel`, and choose a browser mode. With `headless: false`, the browser window can appear during a run. With `headless: true`, it runs without a window.
 
 ```powershell
@@ -97,7 +99,7 @@ Get-ScheduledTask -TaskName 'NaukriProfileScheduler*'
 npm run dashboard
 ```
 
-Expect two Windows tasks, **NaukriProfileScheduler** and **NaukriProfileScheduler-Session**. Open the private dashboard link printed by `npm run dashboard`, check that the worker is active, and turn the workflow **On**. Use the next eligible time and recent activity to check the first scheduled result. The worker runs in your signed-in Windows session while the computer is awake.
+Expect two Windows tasks, **NaukriProfileScheduler** and **NaukriProfileScheduler-Session**. Run `npm run dashboard` from the same folder used by the Windows tasks. Open the private link printed by that command, check that the worker is active, and turn the workflow **On**. If the Windows tasks use the protected `NaukriProfileScheduler` folder under your Windows user profile, start the live dashboard there or use its Windows shortcut. Use the next eligible time and recent activity to check the first scheduled result. The worker runs in your signed-in Windows session while the computer is awake.
 
 The five-minute backup trigger checks whether the worker needs to start. It is separate from the profile update schedule. During normal scheduled operation, the worker selects the next 25–35 minute interval and stores it locally. An already saved interval remains in effect until that cycle finishes. Sign-in or wake can signal a fresh cycle when the saved state allows it. The worker checks pending restoration and retry limits first.
 

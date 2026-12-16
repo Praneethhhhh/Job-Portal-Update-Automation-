@@ -1,3 +1,4 @@
+import { taskAllowsLocalWrites, windowsTaskStatus } from './operation.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,7 @@ const directory = path.join(root, '.local');
 const configFile = path.join(root, 'config.local.json');
 let adapter;
 try {
+  if (!taskAllowsLocalWrites(await windowsTaskStatus(root))) throw new Error('Windows scheduler ownership could not be confirmed');
   if (process.argv.slice(2).join(' ') !== '--confirmed') throw new Error('Explicit supervised confirmation required');
   const config = await readJson(configFile);
   requirePrimaryOnly(config);

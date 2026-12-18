@@ -13,6 +13,9 @@ test('refuses saves without activation and permission', () => {
 });
 test('rejects untrusted origins, missing selectors and rapid schedules', () => {
   assert.throws(() => validate({ ...config, profileUrl: 'https://www.naukri.com.evil.example/profile' }));
+  assert.throws(() => validate({ ...config, profileUrl: 'https://www.naukri.com:444/mnjuser/profile' }));
+  assert.throws(() => validate({ ...config, profileUrl: 'https://user@www.naukri.com/mnjuser/profile' }));
+  assert.throws(() => validate({ ...config, profileUrl: 'https://www.naukri.com/other' }));
   assert.throws(() => validate({ ...config, selectors: {} }));
   assert.throws(() => validate({ ...config, minimumIntervalMinutes: 1 }));
 });

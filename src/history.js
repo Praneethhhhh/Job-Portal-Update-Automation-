@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 
 const outcomes = new Set(['attempt-started', 'cycle-failed', 'recovery-failed', 'cycle-completed', 'recovery-restored']);
 const pageSize = 20;
@@ -27,10 +28,11 @@ function parseEvent(line) {
   return row;
 }
 
-export async function readHistory(directory) {
+// Repair is only enabled by the cycle coordinator while holding the account lock.
+export async function readHistory(directory, { repairInterruptedTail = false } = {}) {
   const file = path.join(directory, 'history.jsonl');
   let handle;
-  try { handle = await fs.open(file, 'r'); }
+  try { handle = await fs.open(file, repairInterruptedTail ? 'r+' : 'r'); }
   catch (error) {
     historyCache.delete(file);
     if (error.code === 'ENOENT') return [];
@@ -41,11 +43,32 @@ export async function readHistory(directory) {
     const cached = historyCache.get(file);
     if (sameVersion(cached?.stat, stat)) return cached.rows.slice();
     historyCache.delete(file);
-    const raw = await handle.readFile('utf8');
+    const raw = await handle.readFile();
     let rows;
-    try { rows = raw.split('\n').filter(Boolean).map(parseEvent); }
+    try {
+      if (repairInterruptedTail && raw.length && raw.at(-1) !== 10) {
+        const boundary = raw.lastIndexOf(10) + 1;
+        const prefix = raw.subarray(0, boundary);
+        const tail = raw.subarray(boundary);
+        rows = prefix.toString('utf8').split('\n').filter(Boolean).map(parseEvent);
+        let complete = true;
+        try { JSON.parse(tail.toString('utf8')); } catch { complete = false; }
+        if (complete) {
+          rows.push(parseEvent(tail.toString('utf8')));
+          await handle.write(Buffer.from('\n'), 0, 1, raw.length);
+        } else {
+          // Preserve the interrupted fragment before removing it from the log.
+          await fs.writeFile(`${file}.interrupted-${randomUUID()}`, tail, { flag: 'wx', mode: 0o600, flush: true });
+          await handle.truncate(boundary);
+        }
+        await handle.sync();
+        rememberHistory(file, await handle.stat(), rows);
+        return rows.slice();
+      }
+      rows = raw.toString('utf8').split('\n').filter(Boolean).map(parseEvent);
+    }
     catch { throw new Error('History is corrupt; manual repair required'); }
-    if (sameVersion(stat, await handle.stat())) rememberHistory(file, stat, rows);
+    if ((!raw.length || raw.at(-1) === 10) && sameVersion(stat, await handle.stat())) rememberHistory(file, stat, rows);
     return rows.slice();
   } finally { await handle.close(); }
 }

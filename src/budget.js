@@ -8,7 +8,8 @@ export function validateBudget(budget) {
       typeof budget.cycleId !== 'string' || !budget.cycleId ||
       typeof budget.closed !== 'boolean' || typeof budget.blocked !== 'boolean' ||
       !Array.isArray(budget.attempts) || budget.attempts.length < 1 || budget.attempts.length > 2 ||
-      budget.attempts.some(a => !a.id || !Number.isFinite(Date.parse(a.startedAt)) ||
+      budget.attempts.some(a => typeof a.id !== 'string' || !a.id || !Number.isFinite(Date.parse(a.startedAt)) ||
+        (a.retryAt !== undefined && (!Number.isSafeInteger(a.retryAt) || !Number.isFinite(new Date(a.retryAt).getTime()) || a.retryAt < 0)) ||
         (a.finishedAt !== undefined && (!Number.isFinite(Date.parse(a.finishedAt)) || Date.parse(a.finishedAt) < Date.parse(a.startedAt))) ||
         (a.failedAt !== undefined && (!Number.isFinite(Date.parse(a.failedAt)) || Date.parse(a.failedAt) < Date.parse(a.startedAt))) ||
         !['running', 'failed', 'success'].includes(a.outcome) || !['cycle', 'recovery'].includes(a.action))) {
@@ -31,9 +32,9 @@ export function budgetStatus(budget, now = Date.now()) {
   const last = budget.attempts.at(-1);
   // Legacy failed records have no completion time. Until migration persists
   // one, conservatively wait from detection rather than guessing from start.
-  const retryAt = Date.parse(last.failedAt ?? new Date(now).toISOString()) + 60000;
+  const retryAt = Math.max(Date.parse(last.failedAt ?? new Date(now).toISOString()) + 60000, last.retryAt ?? 0);
   const exhausted = budget.closed || budget.blocked || budget.attempts.length >= 2;
-  const next = budget.closed || budget.blocked ? end : exhausted ? Math.max(end, retryAt) : retryAt;
+  const next = budget.closed ? Math.max(end, (Date.parse(last.finishedAt) || 0) + 60000) : exhausted ? Math.max(end, retryAt) : retryAt;
   return {
     attemptsUsed: budget.attempts.length, maxAttempts: 2,
     nextEligibleAt: new Date(next).toISOString(),

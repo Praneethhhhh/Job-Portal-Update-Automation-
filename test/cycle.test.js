@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { createCycle, phases, recoveryDecision, publicCycleStatus, runCycle } from '../src/cycle.js';
 import { readJson, writeJson, acquireLock } from '../src/core.js';
 import { WorkflowError } from '../src/errors.js';
@@ -37,6 +39,66 @@ test('a recovery journal cannot follow a replacement account binding', async () 
   assert.equal((await readJson(journal)).accountFingerprint, first);
 }));
 
+test('a torn history append after an interrupted save is archived and recovery completes', async () => fixture(async directory => {
+  const adapter = browser('Original');
+  const start = Date.now();
+  const save = adapter.saveName.bind(adapter);
+  adapter.saveName = async (expected, next) => {
+    if (next === 'Original') throw new WorkflowError('network-unavailable', true);
+    await save(expected, next);
+  };
+  const first = await runCycle({ directory, adapter, now: start });
+  const history = path.join(directory, 'history.jsonl');
+  await fs.appendFile(history, '{"version":1,"eventId":');
+  adapter.saveName = save;
+  const result = await runCycle({ directory, adapter, now: Date.parse(first.nextEligibleAt) });
+  assert.equal(result.outcome, 'restored');
+  assert.deepEqual(adapter.writes, ['Original.', 'Original']);
+  assert.equal(await readJson(path.join(directory, 'pending-cycle.json'), null), null);
+  const artifacts = (await fs.readdir(directory)).filter(name => name.startsWith('history.jsonl.interrupted-'));
+  assert.equal(artifacts.length, 1);
+  assert.equal(await fs.readFile(path.join(directory, artifacts[0]), 'utf8'), '{"version":1,"eventId":');
+}));
+
+test('forced worker termination after a temporary save recovers without a repeated edit', { timeout: 15000 }, async () => fixture(async directory => {
+  const start = Date.now();
+  const profile = path.join(directory, 'mock-profile.json');
+  await writeJson(profile, { name: 'Original' });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { runCycle } from ${JSON.stringify(new URL('../src/cycle.js', import.meta.url).href)};
+    import { readJson, writeJson } from ${JSON.stringify(new URL('../src/core.js', import.meta.url).href)};
+    const [directory, profile, start] = process.argv.slice(1);
+    await runCycle({ directory, now: Number(start), adapter: {
+      async readName() { return (await readJson(profile)).name; },
+      async saveName(expected, next) {
+        await writeJson(profile, { name: next });
+        console.log('temporary-save-committed');
+        await new Promise(() => setInterval(() => {}, 1000));
+      }
+    } });
+  `, directory, profile, String(start)], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = once(child, 'exit');
+  try {
+    const chunk = await Promise.race([
+      once(child.stdout, 'data').then(([data]) => data),
+      exited.then(() => { throw new Error('Worker exited before the simulated power interruption'); })
+    ]);
+    assert.match(chunk.toString(), /temporary-save-committed/);
+    child.kill();
+    await exited;
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill(); }
+  assert.equal((await readJson(profile)).name, 'Original.');
+  const adapter = browser('Original.');
+  const detectedAt = start + 10000;
+  const first = await runCycle({ directory, adapter, now: detectedAt, clock: () => detectedAt });
+  assert.equal(first.reason, 'retry-wait');
+  assert.equal(adapter.reads, 0);
+  const retryAt = Date.parse(first.nextEligibleAt);
+  assert.equal((await runCycle({ directory, adapter, now: retryAt, clock: () => retryAt })).outcome, 'restored');
+  assert.deepEqual(adapter.writes, ['Original']);
+  assert.equal(await readJson(path.join(directory, 'pending-cycle.json'), null), null);
+}));
+
 test('a new Windows session starts one fresh cycle and anchors the next hour', async () => fixture(async directory => {
   const adapter = browser('Original');
   const start = Date.now();
@@ -47,6 +109,54 @@ test('a new Windows session starts one fresh cycle and anchors the next hour', a
   assert.equal(repeated.outcome, 'skipped');
   assert.equal(Date.parse(repeated.nextEligibleAt), wake + 100 + 3600000);
   assert.equal(adapter.writes.length, 4);
+}));
+
+test('a Windows wake cannot start a new cycle before sixty seconds after completion', async () => fixture(async directory => {
+  const adapter = browser('Original');
+  const start = Date.now();
+  assert.equal((await runCycle({ directory, adapter, now: start, clock: () => start })).outcome, 'restored');
+  const wake = start + 10000;
+  const skipped = await runCycle({ directory, adapter, now: wake, sessionStartedAt: wake, clock: () => wake });
+  assert.equal(skipped.reason, 'attempt-spacing');
+  assert.equal(Date.parse(skipped.nextEligibleAt), start + 60000);
+  assert.equal(adapter.writes.length, 2);
+  assert.equal((await runCycle({ directory, adapter, now: start + 60000, sessionStartedAt: wake, clock: () => start + 60000 })).outcome, 'restored');
+  assert.equal(adapter.writes.length, 4);
+}));
+
+test('legacy completion state also preserves the sixty-second Windows wake delay', async () => fixture(async directory => {
+  const adapter = browser('Original');
+  const start = Date.now();
+  await writeJson(path.join(directory, 'state.json'), { status: 'success', lastSuccessAt: new Date(start).toISOString(), lastAttemptAt: new Date(start).toISOString() });
+  const wake = start + 10000;
+  const early = await runCycle({ directory, adapter, now: wake, sessionStartedAt: wake });
+  assert.equal(early.reason, 'attempt-spacing');
+  assert.equal(Date.parse(early.nextEligibleAt), start + 60000);
+  assert.equal(adapter.reads, 0);
+  assert.equal((await runCycle({ directory, adapter, now: start + 60000, sessionStartedAt: wake })).outcome, 'restored');
+}));
+
+test('an access restriction is durably held even if the attempt budget cannot be replaced', async () => fixture(async directory => {
+  const budget = path.join(directory, 'budget.json');
+  const backup = path.join(directory, 'budget.backup');
+  const deadline = Date.now() + 600000;
+  await assert.rejects(runCycle({ directory, adapter: {
+    async readName() {
+      await fs.rename(budget, backup);
+      await fs.mkdir(budget);
+      const error = new WorkflowError('access-restricted');
+      error.retryAt = deadline;
+      throw error;
+    }
+  } }));
+  const batch = await readJson(path.join(directory, 'batch.json'));
+  assert.equal(batch.hold.reason, 'access-restricted');
+  assert.equal(batch.hold.retryAt, deadline);
+  await fs.rmdir(budget);
+  await fs.rename(backup, budget);
+  const adapter = browser('Original');
+  assert.equal((await runCycle({ directory, adapter })).reason, 'shared-hold');
+  assert.equal(adapter.reads, 0);
 }));
 
 test('an editor change before Save gets one delayed retry and never writes the profile', async () => fixture(async directory => {

@@ -4,6 +4,7 @@ import net from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as pause } from 'node:timers/promises';
 
 const execute = promisify(execFile);
 let ownProcessIdentity;
@@ -38,7 +39,9 @@ export function validScheduleTarget(minutes) {
 export function validate(config, saving = false, { readOnly = false, discoverSuccess = false } = {}) {
   if (config.scheduleTargetMinutes !== undefined && !validScheduleTarget(config.scheduleTargetMinutes)) throw new Error('Schedule target must be 5–120 minutes');
   const url = new URL(config.profileUrl);
-  if (url.protocol !== 'https:' || url.hostname !== 'www.naukri.com') throw new Error('Only https://www.naukri.com profiles are supported');
+  if (url.origin !== 'https://www.naukri.com' || url.username || url.password || url.pathname !== '/mnjuser/profile') {
+    throw new Error('Only https://www.naukri.com/mnjuser/profile is supported');
+  }
   if (!Number.isFinite(config.minimumIntervalMinutes) || config.minimumIntervalMinutes < 60) throw new Error('Minimum interval must be at least 60 minutes');
   if (!Number.isFinite(config.timeoutMs) || config.timeoutMs < 1000 || config.timeoutMs > 120000) throw new Error('timeoutMs must be between 1000 and 120000');
   if (config.postSaveDelayMs !== undefined && (!Number.isFinite(config.postSaveDelayMs) || config.postSaveDelayMs < 5000 || config.postSaveDelayMs > 120000)) throw new Error('postSaveDelayMs must be between 5000 and 120000');
@@ -60,15 +63,23 @@ export async function readJson(file, fallback) {
 }
 
 export async function writeJson(file, value) {
-  const temp = `${file}.${process.pid}.tmp`;
+  const temp = `${file}.${randomUUID()}.tmp`;
   let handle;
   try {
-    handle = await fs.open(temp, 'w', 0o600);
+    handle = await fs.open(temp, 'wx', 0o600);
     await handle.writeFile(JSON.stringify(value, null, 2));
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temp, file);
+    // Windows antivirus/indexing can temporarily deny an atomic replacement.
+    // Keep the previous committed file until the replacement succeeds.
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temp, file); break; }
+      catch (error) {
+        if (attempt >= 4 || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        await pause(100 * (attempt + 1));
+      }
+    }
   } finally {
     await handle?.close();
     await fs.unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -85,6 +96,10 @@ export async function acquireLock(directory) {
   const file = path.join(directory, 'run.lock');
   if (process.platform === 'win32') ownProcessIdentity ??= windowsProcessIdentity(process.pid);
   const processIdentity = await ownProcessIdentity;
+  if (process.platform === 'win32' && processIdentity === undefined) {
+    ownProcessIdentity = undefined;
+    throw new Error('Windows process identity temporarily unavailable');
+  }
   const publish = async () => {
     const temporary = path.join(directory, `run.lock.${randomUUID()}.tmp`);
     try {

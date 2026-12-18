@@ -15,6 +15,7 @@ const messages = {
   'validation-required': 'Configured browser validation has not passed.',
   'invalid-schedule-target': 'The saved timer target is invalid.',
   'shared-hold': 'A shared hold is blocking both accounts.',
+  'maintenance-wait': 'The site is temporarily unavailable. Waiting for its retry deadline.',
   'task-unavailable': 'Windows Task Scheduler could not confirm the task is enabled.',
   'tick-failed': 'The worker could not read or update local state.',
   restored: 'The latest attempt finished and the original name was verified.',

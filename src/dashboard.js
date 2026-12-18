@@ -6,7 +6,7 @@ import { acquireLock, readJson, writeJson, validScheduleTarget } from './core.js
 import { activityDisplay, activationReadiness, operationStatus, windowsTaskStatus, taskAllowsLocalWrites, dedicatedBrowsersClosed } from './operation.js';
 import { cachedHistorySummary, readHistoryPage } from './history.js';
 import { accountContext, acquireBrowserLock } from './accounts.js';
-import { readBatch, writeBatch } from './batch.js';
+import { readBatch, releaseBatchHold, writeBatch } from './batch.js';
 import { readWorkerStatus } from './worker-status.js';
 
 const displayLabel = (value, fallback) => typeof value === 'string' && value.trim()
@@ -143,15 +143,15 @@ export async function startDashboard({ root, directory = path.join(root, '.local
             Object.keys(change).some(key => !['holdAt', 'confirmed'].includes(key))) return json(400, { error: 'Confirm the current hold before resuming.' });
         const release = await acquireLock(path.join(directory, 'control'));
         try {
-          const batch = await readBatch(directory);
-          if (!batch.hold || batch.hold.at !== change.holdAt) return json(409, { error: 'The hold changed. Refresh and check it again.' });
-          if (batch.hold.retryAt > Date.now()) return json(409, { error: 'The site retry deadline has not elapsed.' });
           const releaseBrowser = await acquireBrowserLock(directory);
           try {
-            if (batch.hold.reason === 'browser-close-unconfirmed' && !await browsersClosed(directory)) {
+            const batch = await readBatch(directory);
+            if (!batch.hold || batch.hold.at !== change.holdAt) return json(409, { error: 'The hold changed. Refresh and check it again.' });
+            if (batch.hold.retryAt > Date.now()) return json(409, { error: 'The site retry deadline has not elapsed.' });
+            if ((batch.hold.reason === 'browser-close-unconfirmed' || batch.hold.browserExitRequired) && !await browsersClosed(directory)) {
               return json(409, { error: 'The dedicated browser may still be running. Close it and check again.' });
             }
-            await writeBatch(directory, { ...batch, hold: null });
+            await writeBatch(directory, releaseBatchHold(batch));
           }
           finally { await releaseBrowser(); }
           return json(200, { resumed: true });

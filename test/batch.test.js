@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { openBatch, readBatch, validateBatch, writeBatch } from '../src/batch.js';
+import { holdBatch, openBatch, readBatch, validateBatch, writeBatch } from '../src/batch.js';
 import { reserveAttempt } from '../src/budget.js';
 import { runCycle } from '../src/cycle.js';
 import { readJson } from '../src/core.js';
@@ -68,12 +68,28 @@ test('a timed-out tick returns for shutdown only after the hold is durable', asy
   assert.equal(settled, false);
   finish({ outcome: 'skipped' });
   await failure;
+
+  let calls = 0;
+  const recovered = await awaitScheduledTick(new Promise(() => {}), async () => {
+    if (++calls === 1) throw new Error('disk temporarily unavailable');
+  }, 10, 10);
+  assert.equal(recovered, null);
+  assert.equal(calls, 2);
 });
 
 test('a shared hold rejects deadlines outside the supported Date range', () => {
   assert.throws(() => validateBatch({
     ...empty, hold: { reason: 'access-restricted', at: now, retryAt: Number.MAX_SAFE_INTEGER }
   }), /Invalid shared batch state/);
+});
+
+test('site hold persistence does not depend on the availability of account budget files', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'shared-batch-'));
+  t.after(() => fs.rm(directory, { recursive: true }));
+  await fs.mkdir(path.join(directory, 'budget.json'));
+  await holdBatch(directory, 'access-restricted', Date.now() + 60000);
+  assert.equal((await readJson(path.join(directory, 'batch.json'))).hold.reason, 'access-restricted');
+  await assert.rejects(readBatch(directory));
 });
 
 test('reserved attempts and shared holds prevent rotation', () => {

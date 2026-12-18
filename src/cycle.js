@@ -4,9 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { acquireLock, due, readJson, writeJson } from './core.js';
 import { reserveAttempt, budgetStatus, validateBudget } from './budget.js';
 import { readBindingFingerprint } from './accounts.js';
-import { readBatch } from './batch.js';
+import { holdBatch, readBatch, recoverAutomaticHold } from './batch.js';
 import { recordHistory, readHistory } from './history.js';
-import { WorkflowError, failureCode } from './errors.js';
+import { WorkflowError, canRecheckNextWindow, failureCode, isRecoverableFailure } from './errors.js';
 import { validateTestSession } from './test-session.js';
 
 const editorChangedBeforeSave = reason => ['other-fields-changed', 'editor-changed-before-save'].includes(reason);
@@ -106,7 +106,7 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
   };
   let releaseReservation;
   try {
-    if ((await readBatch(shared)).hold) return { outcome: 'skipped', reason: 'shared-hold' };
+    if ((await recoverAutomaticHold(shared, now)).hold) return { outcome: 'skipped', reason: 'shared-hold' };
     if (!(await authorize())) return { outcome: 'skipped', reason: 'workflow-off' };
     cycle = await readJson(journalFile, null);
     const accountFingerprint = await readBindingFingerprint(directory);
@@ -127,7 +127,7 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
       if (!cycle && testSession.lastAttemptAt && now < next && !(sessionStartedAt > Date.parse(testSession.lastAttemptAt))) return { outcome: 'skipped', reason: 'minimum-interval-after-test', nextEligibleAt: new Date(next).toISOString() };
     }
     // Validate storage before reserving or accessing the browser.
-    const history = await readHistory(directory);
+    const history = await readHistory(directory, { repairInterruptedTail: true });
     historyIds = new Set(history.map(row => row.eventId));
     if (recoverOnly && !cycle) return { outcome: 'nothing-to-recover' };
     const state = await readJson(stateFile, {});
@@ -138,8 +138,9 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
       let budgetChanged = false;
       const interrupted = previous.attempts.at(-1);
       const rejectedBeforeSave = interrupted.outcome === 'failed' && editorChangedBeforeSave(interrupted.reason);
-      // Migrate older attempts that classified this local form guard as permanent.
-      if (previous.blocked && rejectedBeforeSave) {
+      // Preserve the journal and retry older transient editor failures.
+      if (previous.blocked && interrupted.outcome === 'failed' && (isRecoverableFailure(interrupted.reason) ||
+          (canRecheckNextWindow(interrupted.reason) && now >= Date.parse(previous.startedAt) + previous.intervalMs))) {
         previous.blocked = false;
         budgetChanged = true;
       }
@@ -176,15 +177,21 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
       return { outcome: 'nothing-to-recover', reason: 'no-save-was-sent' };
     }
     // Preserve the earlier prototype's cooldown during migration.
-    if (!minuteTest && !previous && !cycle && !(sessionStartedAt > Date.parse(state.lastSuccessAt)) &&
-        !due(state, { minimumIntervalMinutes }, now)) return { outcome: 'skipped', reason: 'minimum-interval' };
+    if (!minuteTest && !previous && !cycle) {
+      const lastSuccess = Date.parse(state.lastSuccessAt);
+      if (sessionStartedAt > lastSuccess) {
+        if (now < lastSuccess + 60000) return { outcome: 'skipped', reason: 'attempt-spacing', nextEligibleAt: new Date(lastSuccess + 60000).toISOString() };
+      } else if (!due(state, { minimumIntervalMinutes }, now)) return { outcome: 'skipped', reason: 'minimum-interval' };
+    }
     // A new Windows session starts a new budget after transient failures too.
     // Access restrictions and other manual-attention failures keep their block.
     const freshSession = !minuteTest && previous && !previous.blocked &&
       sessionStartedAt > Math.max(Date.parse(previous.attempts.at(-1).startedAt), Date.parse(state.lastSuccessAt) || 0);
-    if (freshSession && previous.attempts.at(-1).outcome === 'failed') {
-      const retryAt = Date.parse(previous.attempts.at(-1).failedAt) + 60000;
-      if (now < retryAt) return { outcome: 'skipped', reason: 'retry-wait', nextEligibleAt: new Date(retryAt).toISOString() };
+    if (freshSession) {
+      const last = previous.attempts.at(-1);
+      const completedAt = Date.parse(last.failedAt ?? last.finishedAt ?? state.lastSuccessAt ?? last.startedAt);
+      const retryAt = Math.max(completedAt + 60000, last.retryAt ?? 0);
+      if (now < retryAt) return { outcome: 'skipped', reason: last.outcome === 'failed' ? 'retry-wait' : 'attempt-spacing', nextEligibleAt: new Date(retryAt).toISOString() };
     }
     const resumeCycle = unusedJournal ? null : cycle;
     const reserved = reserveAttempt(freshSession ? null : previous, { now, minimumIntervalMinutes, cycleId: resumeCycle?.id, action: resumeCycle ? 'recovery' : 'cycle', minuteTest, scheduledIntervalMs, batchWindow });
@@ -240,12 +247,18 @@ export async function runCycle({ directory, shared = directory, adapter, minimum
     const stoppedBeforeSave = attempt.action === 'cycle' && cycle?.phase === 'temporary-submit-intent' && editorChangedBeforeSave(reason);
     attempt.outcome = 'failed';
     attempt.failedAt = timestamp();
-    const retryable = error instanceof WorkflowError && (error.retryable || editorChangedBeforeSave(reason));
+    const retryable = isRecoverableFailure(reason) || (error instanceof WorkflowError && error.retryable);
     budget.blocked = !retryable;
     attempt.reason = reason;
-    if (reason === 'access-restricted' && Number.isSafeInteger(error.retryAt)) attempt.retryAt = error.retryAt;
+    if (['access-restricted', 'site-maintenance'].includes(reason) && Number.isSafeInteger(error.retryAt)) attempt.retryAt = error.retryAt;
     if (stoppedBeforeSave) attempt.stoppedBeforeSave = true;
-    await writeJson(budgetFile, budget);
+    try { await writeJson(budgetFile, budget); }
+    catch (storageError) {
+      // If the attempt record cannot be committed, preserve the site's hold
+      // independently before returning the storage failure to the worker.
+      if (['access-restricted', 'site-maintenance'].includes(reason)) await holdBatch(shared, reason, attempt.retryAt);
+      throw storageError;
+    }
     await event(attempt.action === 'recovery' ? 'recovery-failed' : 'cycle-failed', `${attempt.id}:failed`, reason);
     if (stoppedBeforeSave) await fs.unlink(journalFile);
     const state = await readJson(stateFile, {});

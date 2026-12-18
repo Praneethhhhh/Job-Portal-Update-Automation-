@@ -7,6 +7,9 @@ function request(url, options = {}) {
 }
 const time = value => value ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Calcutta', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(value)) : 'No record yet';
 const budgetLabels = { ready: 'Ready for an eligible attempt', completed: 'Window completed', 'retry-wait': 'Waiting before the single retry', 'retry-ready': 'Single retry eligible', exhausted: 'Two attempts used · waiting for next window', 'manual-attention': 'Stopped · manual attention required' };
+function budgetLabel(account) {
+  return account.automaticRetry && account.budgetState === 'manual-attention' ? 'Waiting for next window' : budgetLabels[account.budgetState];
+}
 let state, busy = false, loading = false;
 let activityLoading = false, pageIndex = 0, nextCursor = null;
 let cursors = [null];
@@ -23,7 +26,9 @@ function renderScheduleRange() {
   $('save-schedule').disabled = busy || !state || !input.validity.valid || minutes === state.scheduleTargetMinutes;
 }
 function accountNeedsAttention(status, slot, account) {
-  if (!account.readiness.ready || account.restorationRequired) return true;
+  if (!account.readiness.ready || account.manualAttention) return true;
+  if (account.automaticRetry && (!status.hold || status.hold.reason === 'site-maintenance')) return false;
+  if (account.restorationRequired) return true;
   if (status.batchStates?.[slot] !== 'attention') return false;
   const verifiedSinceBatchOpened = account.lastOutcome === 'success' &&
     Date.parse(account.lastCompletedAt) > Date.parse(status.batchStartedAt);
@@ -36,9 +41,11 @@ function renderAccounts(status) {
   const cards = Object.entries(status.accounts).map(([slot, account]) => {
     const card = Object.assign(document.createElement('article'), { className: 'account-card' });
     const title = Object.assign(document.createElement('h3'), { textContent: `${status.accountLabels[slot]}’s dashboard` });
-    const readiness = accountNeedsAttention(status, slot, account) ? 'Needs attention' : 'Ready';
+    const attention = accountNeedsAttention(status, slot, account);
+    const readiness = attention ? 'Needs attention' : account.automaticRetry
+      ? account.restorationRequired ? 'Recovery scheduled' : 'Retry scheduled' : 'Ready';
     const result = { running: 'Attempt in progress', success: 'Original name restored', failed: 'Last attempt failed' }[account.lastOutcome];
-    const badge = Object.assign(document.createElement('span'), { className: `account-badge${readiness === 'Ready' ? ' ready' : ''}`, textContent: readiness });
+    const badge = Object.assign(document.createElement('span'), { className: `account-badge${attention ? '' : ' ready'}`, textContent: readiness });
     const heading = Object.assign(document.createElement('div'), { className: 'account-heading' });
     heading.append(title, badge);
     const metrics = Object.assign(document.createElement('dl'), { className: 'account-metrics' });
@@ -55,7 +62,7 @@ function renderAccounts(status) {
     footer.append(...[
       account.restorationRequired ? 'Original name restoration pending' : result ?? 'No recorded outcome',
       `Account last updated: ${time(account.lastCompletedAt)}`,
-      `${account.attemptsUsed ?? '—'} / 2 attempts · ${budgetLabels[account.budgetState] ?? 'Budget unavailable'}`
+      `${account.attemptsUsed ?? '—'} / 2 attempts · ${budgetLabel(account) ?? 'Budget unavailable'}`
     ].map(textContent => Object.assign(document.createElement('p'), { textContent })));
     card.append(heading, metrics, footer);
     return card;
@@ -85,14 +92,17 @@ function render(status) {
   const selectedNeedsAttention = accountNeedsAttention(status, selectedAccount, selected);
   $('account-batch-state').textContent = ({
     pending: 'Waiting for its turn', reserved: 'Attempt reserved', completed: 'Batch update completed', failed: 'Batch attempt failed',
-    attention: selectedNeedsAttention ? 'Needs attention' : 'Account revalidated after this batch', skipped: 'Skipped in this batch', 'restored-only': 'Recovery checked; no completed update'
+    attention: selectedNeedsAttention ? 'Needs attention' : selected.automaticRetry ? 'Recheck in next window' : 'Account revalidated after this batch', skipped: 'Skipped in this batch', 'restored-only': 'Recovery checked; no completed update'
   })[status.batchStates?.[selectedAccount]] ?? '';
   $('shared-hold').hidden = !status.hold;
-  $('hold-details').textContent = status.hold?.reason === 'browser-close-unconfirmed'
+  $('hold-details').textContent = status.hold?.reason === 'site-maintenance'
+    ? `Site temporarily unavailable. Automatic retry after ${time(status.hold.retryAt)}.`
+    : status.hold?.reason === 'browser-close-unconfirmed'
     ? 'Confirm the dedicated browser has exited before resuming.'
     : status.hold?.retryAt ? `Check that the site restriction has cleared. Retry deadline: ${time(status.hold.retryAt)}.`
       : 'Check that the site restriction has cleared before resuming.';
   $('resume').disabled = busy || (status.hold?.retryAt ?? 0) > Date.now();
+  $('resume').hidden = status.hold?.reason === 'site-maintenance' && status.hold.retryAt > Date.now();
   $('activation').setAttribute('aria-checked', String(data.enabled));
   $('activation').disabled = busy;
   $('activation-label').textContent = data.enabled ? 'On' : 'Off';
@@ -105,9 +115,10 @@ function render(status) {
   $('page-checks').textContent = data.setup?.[requiredCheck] === 'passed' ? `${mode} check passed` : `${mode} check required`;
   $('live-check').textContent = data.setup?.supervisedCycle === 'passed' ? 'Original name verified restored' : 'Not verified yet';
   $('recovery').hidden = !data.restorationRequired;
+  $('recovery').querySelector('strong').textContent = data.automaticRetry ? 'Automatic restoration pending' : 'Restoration needs attention';
   for (const [id, key] of [['completed-today','completedToday'],['completed-total','completedTotal'],['failed-today','failedToday'],['failed-total','failedTotal']]) $(id).textContent = data[key] ?? '—';
   $('attempts').replaceChildren(document.createTextNode(data.attemptsUsed ?? '—'), Object.assign(document.createElement('small'), { textContent: ' / 2 attempts' }));
-  $('budget-state').textContent = budgetLabels[data.budgetState] ?? 'Local state unavailable';
+  $('budget-state').textContent = budgetLabel(data) ?? 'Local state unavailable';
   const heartbeatAge = Date.now() - Date.parse(status.worker?.at);
   const staleHeartbeat = data.scheduler.running && heartbeatAge > 180000;
   $('scheduler').textContent = { enabled: data.scheduler.running ? 'Enabled · runner active' : 'Enabled · runner stopped', paused: 'Paused in Windows', 'not-installed': 'Not installed', unknown: 'Unknown' }[data.scheduler.state] ?? 'Unknown';

@@ -116,7 +116,7 @@ test('history deduplicates IDs, uses IST days and fails closed on corrupt record
   await recordHistory(directory, row);
   assert.equal((await readHistory(directory)).length, 1);
   assert.equal(summarizeHistory(await readHistory(directory), Date.parse('2026-11-23T00:00:00Z')).completedToday, 1);
-  await fs.appendFile(path.join(directory, 'history.jsonl'), '{broken');
+  await fs.appendFile(path.join(directory, 'history.jsonl'), '{broken\n');
   await assert.rejects(readHistory(directory), /corrupt/);
   let touched = false;
   await assert.rejects(runCycle({ directory, adapter: { async readName() { touched = true; } } }));

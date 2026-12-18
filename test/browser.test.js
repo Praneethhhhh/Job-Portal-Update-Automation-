@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { chromium } from 'playwright';
 import { createBrowserAdapter, minimizeBrowserWindow } from '../src/browser.js';
 import { readBatch } from '../src/batch.js';
@@ -128,7 +129,7 @@ test('a rate limit takes precedence over a concurrent retryable document failure
   const navigate = page.goto.bind(page);
   await navigate(config.profileUrl);
   await page.route('https://profile.test/rate-limit', route => route.fulfill({ status: 429, headers: { 'Retry-After': '600' } }));
-  await page.route('https://profile.test/unavailable', route => route.fulfill({ status: 503 }));
+  await page.route('https://profile.test/unavailable', route => route.fulfill({ status: 503, headers: { 'Retry-After': '1200' } }));
   page.goto = async () => {
     await page.evaluate(() => fetch('/rate-limit'));
     return navigate('https://profile.test/unavailable');
@@ -137,7 +138,7 @@ test('a rate limit takes precedence over a concurrent retryable document failure
   await assert.rejects(adapter.readName(), { code: 'access-restricted', retryable: false });
   const { hold } = await readBatch(directory);
   assert.equal(hold.reason, 'access-restricted');
-  assert.ok(hold.retryAt >= before + 600000);
+  assert.ok(hold.retryAt >= before + 1200000);
 }));
 
 test('service unavailable with Retry-After holds both accounts', async () => fixture({}, async ({ directory, page }) => {
@@ -145,10 +146,18 @@ test('service unavailable with Retry-After holds both accounts', async () => fix
   const adapter = createBrowserAdapter(page, config, { account });
   await page.route(config.profileUrl, route => route.fulfill({ status: 503, headers: { 'Retry-After': '120' } }));
   const start = Date.now();
-  await assert.rejects(adapter.readName(), { code: 'access-restricted', retryable: false });
+  await assert.rejects(adapter.readName(), { code: 'site-maintenance', retryable: true });
   const { hold } = await readBatch(directory);
-  assert.equal(hold.reason, 'access-restricted');
+  assert.equal(hold.reason, 'site-maintenance');
   assert.ok(hold.retryAt >= start + 120000);
+}));
+
+test('offline navigation is retryable and does not submit anything', async () => fixture({}, async ({ directory, page, adapter, model }) => {
+  await page.route(config.profileUrl, route => route.abort('internetdisconnected'));
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'network-unavailable');
+  assert.equal(result.retryable, true);
+  assert.deepEqual(model.saves, []);
 }));
 
 test('real browser closes wrong same-URL dialog and completes only Basic details saves', async () => fixture({ initialHeadline: true }, async ({ directory, adapter, model }) => {
@@ -200,9 +209,61 @@ test('redirect to another origin stops before reading or saving the profile', as
   assert.deepEqual(model.saves, []);
 }));
 
+test('a failed foreign redirect during the edit click takes precedence over a network error', async () => {
+  // Simulate Chromium reporting the redirect request before committing its
+  // own network error document. No subsequent locator access is needed.
+  const page = new EventEmitter();
+  const frame = {};
+  let currentUrl = config.profileUrl;
+  page.url = () => currentUrl;
+  page.mainFrame = () => frame;
+  page.setDefaultTimeout = () => {};
+  page.goto = async () => ({ status: () => 200 });
+  page.getByText = () => ({ filter: () => ({ count: async () => 0 }) });
+  page.locator = () => ({
+    filter: () => ({ count: async () => 0 }), count: async () => 1, waitFor: async () => {},
+    async click() {
+      page.emit('request', { isNavigationRequest: () => true, redirectedFrom: () => ({}), frame: () => frame, url: () => 'https://foreign.test/login' });
+      currentUrl = 'chrome-error://chromewebdata/';
+      throw new Error('net::ERR_NAME_NOT_RESOLVED');
+    }
+  });
+  await assert.rejects(createBrowserAdapter(page, config).readName(), { code: 'unexpected-profile-origin', retryable: false });
+});
+
+test('a visible security challenge during a maintenance response remains an access restriction', async () => fixture({}, async ({ directory, page, model }) => {
+  const account = accountContext(directory, config);
+  const adapter = createBrowserAdapter(page, config, { account });
+  const originalLocator = page.locator.bind(page);
+  page.locator = selector => {
+    const locator = originalLocator(selector);
+    if (selector === '#basic-edit') locator.click = async () => {
+      await page.route('https://profile.test/maintenance', route => route.fulfill({ status: 503, headers: { 'Retry-After': '120' } }));
+      await page.evaluate(() => fetch('/maintenance'));
+      await page.evaluate(() => document.querySelector('#challenge').hidden = false);
+      throw new Error('Click interrupted');
+    };
+    return locator;
+  };
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'access-restricted');
+  assert.equal(result.retryable, false);
+  assert.equal((await readBatch(directory)).hold.reason, 'access-restricted');
+  assert.deepEqual(model.saves, []);
+}));
+
+test('a 503 response without Retry-After cannot hide a visible security challenge', async () => fixture({}, async ({ directory, adapter, page, model }) => {
+  await page.route(config.profileUrl, route => route.fulfill({ status: 503, contentType: 'text/html', body: '<p>Verify you are human</p>' }));
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'authentication-required');
+  assert.equal(result.retryable, false);
+  assert.deepEqual(model.saves, []);
+}));
+
 test('wrong edit target cannot submit Resume headline', async () => fixture({ wrongEdit: true }, async ({ directory, adapter, model }) => {
   const result = await runCycle({ directory, adapter });
   assert.equal(result.outcome, 'failed');
+  assert.equal(result.reason, 'unexpected-editor');
   assert.equal(result.retryable, false);
   assert.equal(model.saves.length, 0);
 }));
@@ -275,7 +336,7 @@ for (const interruption of ['login', 'captcha', 'restricted', 'uninspectable']) 
     assert.equal(first.reason, interruption === 'restricted' ? 'access-restricted' : interruption === 'uninspectable' ? 'security-state-unavailable' : 'authentication-required');
     const requests = model.requests;
     const second = await runCycle({ directory, adapter, now: Date.now() + 61000 });
-    assert.equal(second.reason, 'manual-attention');
+    assert.equal(second.reason, interruption === 'restricted' ? 'shared-hold' : 'manual-attention');
     assert.equal(model.requests, requests);
     assert.equal(model.saves.length, 0);
   }));
@@ -290,6 +351,19 @@ test('login-interrupted navigation is not retryable', async () => fixture({}, as
   const result = await runCycle({ directory, adapter });
   assert.equal(result.reason, 'authentication-required');
   assert.equal(result.retryable, false);
+}));
+
+test('editor visibility timeout without a challenge remains retryable', async () => fixture({}, async ({ directory, adapter, page, model }) => {
+  const originalLocator = page.locator.bind(page);
+  page.locator = selector => {
+    const locator = originalLocator(selector);
+    if (selector === '#basic-edit') locator.waitFor = async () => { throw new Error('Editor unavailable'); };
+    return locator;
+  };
+  const result = await runCycle({ directory, adapter });
+  assert.equal(result.reason, 'editor-unavailable');
+  assert.equal(result.retryable, true);
+  assert.equal(model.saves.length, 0);
 }));
 
 test('generic click failure without a challenge remains eligible for one retry', async () => fixture({}, async ({ directory, adapter, page }) => {

@@ -79,7 +79,7 @@ npm run verify -- --background # headless: true
 
 The read-only check opens the editor without saving. In live testing, Naukri returned HTTP 403 for headless Chrome while the visible check passed. If your chosen mode fails, resolve it before continuing. If you switch modes, validate the mode you intend to run.
 
-Once the read-only check passes and you have confirmed Naukri permits the workflow, set `permissionConfirmed` and `enabled` to `true`. Run the supervised check once.
+Once the read-only check passes and you have confirmed Naukri permits the workflow, set `permissionConfirmed` to `true` for the selected account. Keep the workflow Off for a supervised check. With two accounts, use the appropriate `--account primary` or `--account sister` flag on each verification command.
 
 ```powershell
 npm run verify-save
@@ -108,12 +108,32 @@ The five-minute backup trigger checks whether the worker needs to start. It is s
 | If you want to… | Do this |
 | --- | --- |
 | Stop future updates | Turn **Off** in the dashboard. A cycle already in progress may finish restoring the name. |
-| Check a failure or pending restoration | Run `npm run status`. When eligible, `npm run recover` attempts restoration only. |
-| Refresh an expired login | Run `npm run login` and complete any verification prompt yourself. |
+| Check a failure or pending restoration | Check the dashboard's account activity, or run `npm run status -- --account primary` (use `sister` for the second account). A pending restoration is retried automatically when eligible. |
+| Wi-Fi disconnected, site temporarily unavailable, or editor timeout | Leave the workflow On. The worker observes its existing retry budget and resumes at an eligible window. A maintenance `Retry-After` deadline pauses both accounts until it expires, even after an interrupted state write. Expired maintenance holds also clear when the workflow is Off. |
+| Laptop shuts down, sleeps, or the worker unexpectedly exits | Sign in again. Windows starts the worker and the five-minute watchdog restarts it if necessary. The saved attempt budget and recovery journal survive the interruption. |
+| Local storage unavailable | Restore access or free disk space. The worker will retry when it can safely persist and read the recovery state. |
+| Refresh an expired login | Turn Off, run `npm run login -- --account primary` (or `sister`), and complete verification yourself. If a restoration is pending, run `npm run recover -- --account primary` (or `sister`) when eligible, then follow the browser verification steps in section 3 before turning On. |
+| Shared access-restriction hold | Wait for the displayed deadline, if present, and confirm the restriction has cleared before using Resume. |
 | Change the browser, mode, or selectors | Run the matching read-only check and supervised validation again. |
 | Pause or remove the Windows tasks | Use `.\scripts\install-task.ps1 -Pause` to pause the worker, `-Resume` to resume, or `-Remove` to uninstall the tasks. |
 
 A transient failure can receive one retry after at least 60 seconds. Security challenges, access restrictions, and conflicting profile changes stop automatic retries. If a run is interrupted between saves, the period can remain visible until restoration succeeds.
+
+The dashboard may show failures even while the worker is recovering. A successful recovery counts once when the temporary edit was verified and the original name was restored. If a browser exit could not be confirmed, the worker checks for its dedicated browser processes and resumes automatically once they are confirmed gone. Older holds and genuine security restrictions can require manual confirmation. Keep the original account session and local recovery files intact. The scheduler never needs an AI subscription to run, retry, restore, or show its dashboard.
+
+If an account requires manual sign-in, turn Off in the dashboard, let an active attempt finish, and run these commands from the installed folder. Replace `primary` with `sister` for the other account.
+
+```powershell
+npm run login -- --account primary
+npm run status -- --account primary
+# Only if restoration is pending and the budget is eligible:
+npm run recover -- --account primary
+# Once restored, at the next eligible time:
+npm run verify -- --account primary
+npm run verify-save -- --account primary
+```
+
+Add `--background` to `verify` if the selected account uses `headless: true`. Turn the workflow On after the supervised check passes. If the site rejects a name or its editor changes, complete the necessary manual correction and repeat the checks. A genuinely damaged recovery journal requires reviewing the original name before further writes.
 
 Keep `config.local.json` and `.local/` private. Each computer needs its own login and validation. Use one active computer per account because run limits are stored locally.
 

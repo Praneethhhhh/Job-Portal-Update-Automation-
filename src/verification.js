@@ -6,7 +6,7 @@ import { publicCycleStatus, runCycle } from './cycle.js';
 import { budgetStatus } from './budget.js';
 import { readHistory } from './history.js';
 import { readBindingFingerprint } from './accounts.js';
-import { readBatch } from './batch.js';
+import { recoverAutomaticHold } from './batch.js';
 
 const kinds = ['visibleDryRun', 'backgroundDryRun', 'supervisedCycle'];
 const selectors = ['edit', 'editor', 'heading', 'name', 'close', 'save', 'success', 'challenge', 'validationError', 'identity'];
@@ -73,7 +73,7 @@ export async function verifyDryRun({ directory, shared = directory, config, adap
   const kind = background ? 'backgroundDryRun' : 'visibleDryRun';
   try {
     await readVerification(directory);
-    if ((await readBatch(shared)).hold) return { check: kind, outcome: 'skipped', reason: 'shared-hold' };
+    if ((await recoverAutomaticHold(shared)).hold) return { check: kind, outcome: 'skipped', reason: 'shared-hold' };
     const fingerprint = await readBindingFingerprint(directory);
     let status = 'failed';
     try {

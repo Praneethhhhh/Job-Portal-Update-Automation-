@@ -38,7 +38,7 @@ export async function runMinuteTest({ root, directory, createAdapter, pause = pa
     for (let index = 0; index < 2; index++) {
       if (stopped() || now() >= Date.parse(session.expiresAt)) { await update({ status: 'stopped' }); return { outcome: 'stopped' }; }
       const result = await runCycle({ directory, adapter: createAdapter({ ...config, headless: false }), minimumIntervalMinutes: 1,
-        minuteTestSessionId: session.id, now: now(), closeAdapter: true, lockReservation: () => acquireControlLock(directory),
+        minuteTestSessionId: session.id, now: now(), clock: now, closeAdapter: true, lockReservation: () => acquireControlLock(directory),
         authorize: async () => {
           const current = await readJson(configFile);
           requirePrimaryOnly(current);

@@ -4,6 +4,8 @@ import { accountContext, acquireBrowserLock, hasAccountBinding, verifyAccountIde
 import { holdBatch, readBatch } from './batch.js';
 import { setTimeout as pauseFor } from 'node:timers/promises';
 
+const networkFailure = error => /net::ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|NAME_NOT_RESOLVED|CONNECTION_(?:RESET|REFUSED|CLOSED|TIMED_OUT)|TIMED_OUT|ADDRESS_UNREACHABLE)\b/.test(error?.message ?? '');
+
 export function createBrowserAdapter(page, config, { account, discoverSuccess = false, pause = pauseFor } = {}) {
   const s = config.selectors;
   const postSaveDelayMs = config.postSaveDelayMs ?? 5000;
@@ -12,27 +14,54 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
   let verifiedName = null;
   let restricted = false;
   let retryAt;
+  let maintenanceUntil;
+  let navigationRedirect;
+  page.on('request', request => {
+    if (!request.isNavigationRequest() || !request.redirectedFrom()) return;
+    try {
+      if (request.frame() !== page.mainFrame()) return;
+      const destination = new URL(request.url());
+      if (destination.origin !== new URL(config.profileUrl).origin) navigationRedirect = 'unexpected-profile-origin';
+      else if (/login|registration/i.test(destination.pathname)) navigationRedirect = 'authentication-required';
+    } catch { /* The response and committed page are checked independently. */ }
+  });
   page.on('response', response => {
     const status = response.status();
+    const request = response.request();
+    if (new URL(response.url()).origin !== new URL(config.profileUrl).origin) return;
+    if (status >= 300 && status < 400 && response.headers().location && request.isNavigationRequest()) {
+      // A redirect can be observed before Chromium commits the destination.
+      // This prevents a timeout on about:blank from masking a security redirect.
+      try {
+        if (request.frame() === page.mainFrame()) {
+          const destination = new URL(response.headers().location, response.url());
+          if (destination.origin !== new URL(config.profileUrl).origin) navigationRedirect = 'unexpected-profile-origin';
+          else if (/login|registration/i.test(destination.pathname)) navigationRedirect = 'authentication-required';
+        }
+      } catch { /* The committed page is independently checked below. */ }
+    }
     if (![403, 429, 503].includes(status)) return;
     const value = response.headers()['retry-after']?.trim();
     if (status === 503 && !value) return;
-    const request = response.request();
-    if (new URL(response.url()).origin !== new URL(config.profileUrl).origin ||
-        !['document', 'fetch', 'xhr'].includes(request.resourceType())) return;
-    restricted = true;
-    if (!value) return;
-    const deadline = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : Date.parse(value);
-    if (Number.isSafeInteger(deadline) && Number.isFinite(new Date(deadline).getTime())) retryAt = Math.max(retryAt ?? 0, deadline);
+    if (!['document', 'fetch', 'xhr'].includes(request.resourceType())) return;
+    const deadline = /^\d+$/.test(value ?? '') ? Date.now() + Number(value) * 1000 : Date.parse(value ?? '');
+    const valid = Number.isSafeInteger(deadline) && Number.isFinite(new Date(deadline).getTime());
+    if (status === 503) {
+      maintenanceUntil = Math.max(maintenanceUntil ?? 0, Date.now() + 60000, valid ? deadline : 0);
+    } else {
+      restricted = true;
+      if (valid) retryAt = Math.max(retryAt ?? 0, deadline);
+    }
   });
   async function rejectRestriction() {
     const error = new WorkflowError('access-restricted');
-    error.retryAt = retryAt;
-    try { if (account) await holdBatch(account.local, error.code, retryAt); }
+    error.retryAt = Math.max(retryAt ?? 0, maintenanceUntil ?? 0) || undefined;
+    try { if (account) await holdBatch(account.local, error.code, error.retryAt); }
     finally { throw error; }
   }
-  async function challenge() {
+  async function checkSecurity() {
     if (restricted) await rejectRestriction();
+    if (navigationRedirect) throw new WorkflowError(navigationRedirect);
     const current = new URL(page.url());
     if (current.protocol !== 'https:' || current.origin !== new URL(config.profileUrl).origin) {
       throw new WorkflowError('unexpected-profile-origin');
@@ -41,18 +70,51 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
         await page.locator(s.challenge || 'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], [data-sitekey]').filter({ visible: true }).count() ||
         await page.getByText(/^(?:verify you are human|complete the captcha|security verification|enter (?:the )?otp)$/i).filter({ visible: true }).count()) throw new WorkflowError('authentication-required');
   }
-  async function unique(locator) {
+  async function challenge() {
+    await checkSecurity();
+    if (maintenanceUntil) await rejectMaintenance();
+  }
+  async function rejectMaintenance() {
+    const error = new WorkflowError('site-maintenance', true);
+    error.retryAt = maintenanceUntil;
+    try { if (account) await holdBatch(account.local, error.code, maintenanceUntil); }
+    finally { throw error; }
+  }
+  async function unique(locator, unavailableCode = 'editor-unavailable') {
     if (await locator.count() > 1) throw new WorkflowError('ambiguous-editor');
     try { await locator.waitFor({ state: 'visible' }); }
-    catch { await challenge(); throw new WorkflowError('editor-unavailable'); }
+    catch {
+      await challenge();
+      throw new WorkflowError(unavailableCode, unavailableCode === 'editor-unavailable');
+    }
     if (await locator.count() !== 1) throw new WorkflowError('ambiguous-editor');
     return locator;
   }
   async function guarded(operation) {
     try { return await operation(); }
     catch (error) {
-      if (restricted && error?.code !== 'access-restricted') await rejectRestriction();
+      if (restricted) {
+        if (error?.code !== 'access-restricted') await rejectRestriction();
+        throw error;
+      }
+      if (navigationRedirect) error = new WorkflowError(navigationRedirect);
+      if (maintenanceUntil && ['authentication-required', 'unexpected-profile-origin'].includes(error?.code)) {
+        restricted = true;
+        await rejectRestriction();
+      }
+      if (maintenanceUntil && error?.code !== 'site-maintenance') {
+        try { await checkSecurity(); }
+        catch (checkError) {
+          if (checkError?.code === 'access-restricted') throw checkError;
+          if (['authentication-required', 'unexpected-profile-origin'].includes(checkError?.code)) {
+            restricted = true;
+            await rejectRestriction();
+          }
+        }
+        await rejectMaintenance();
+      }
       if (error instanceof WorkflowError) throw error;
+      if (networkFailure(error) && page.url() === 'chrome-error://chromewebdata/') throw new WorkflowError('network-unavailable', true);
       // Navigation and clicks can fail because authentication changed underneath
       // them. Never turn those interruptions into transient automatic retries.
       try { await challenge(); }
@@ -70,6 +132,15 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
     try {
       response = await page.goto(config.profileUrl, { waitUntil: 'domcontentloaded' });
     } catch (error) {
+      if (restricted) await rejectRestriction();
+      if (navigationRedirect) throw new WorkflowError(navigationRedirect);
+      if (maintenanceUntil) await rejectMaintenance();
+      // Chromium may commit its own error document during an offline request.
+      // Only recognized transport failures on the configured navigation qualify.
+      if (networkFailure(error) &&
+          (page.url() === initialUrl || page.url() === 'chrome-error://chromewebdata/' || page.url() === config.profileUrl)) {
+        throw new WorkflowError('network-unavailable', true);
+      }
       // A timeout on a fresh blank tab has no committed foreign document.
       if (error?.name === 'TimeoutError' && initialUrl === 'about:blank' && page.url() === initialUrl) {
         throw new WorkflowError('profile-navigation-timeout', true);
@@ -77,7 +148,12 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
       throw error;
     }
     if (restricted || [403, 429].includes(response?.status())) await rejectRestriction();
-    if (response?.status() >= 500) throw new WorkflowError('site-unavailable', true);
+    if (navigationRedirect) throw new WorkflowError(navigationRedirect);
+    if (maintenanceUntil) await challenge();
+    if (response?.status() >= 500) {
+      await checkSecurity();
+      throw new WorkflowError('site-unavailable', true);
+    }
   }
   async function checkIdentity(bind = false) {
     if (!bind && (!account || (!account.identityRequired && !await hasAccountBinding(account)))) return;
@@ -109,7 +185,7 @@ export function createBrowserAdapter(page, config, { account, discoverSuccess = 
     }
     if (!(await modal.filter({ visible: true }).count())) await (await unique(page.locator(s.edit))).click();
     modal = await unique(page.locator(s.editor));
-    await unique(title(modal));
+    await unique(title(modal), 'unexpected-editor');
     const name = await unique(modal.locator(s.name));
     if (!(await name.evaluate(e => e.tagName === 'INPUT' && ['text', ''].includes(e.getAttribute('type') ?? '')))) throw new WorkflowError('unsupported-name-field');
     await challenge();

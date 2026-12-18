@@ -4,43 +4,60 @@ import { randomInt } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { acquireLock, readJson, validate, validScheduleTarget } from './core.js';
 import { runCycle } from './cycle.js';
-import { configurationId } from './verification.js';
-import { automationReadiness } from './operation.js';
-import { readBatch } from './batch.js';
+import { configurationId, readVerification } from './verification.js';
+import { automationReadiness, dedicatedBrowsersClosed } from './operation.js';
+import { recoverAutomaticHold } from './batch.js';
+import { canRecheckNextWindow, isRecoverableFailure } from './errors.js';
+import { validateBudget } from './budget.js';
 import { runBatchTick } from './batch-worker.js';
 
-export async function awaitScheduledTick(tick, persistHold, timeoutMs = 12 * 60000) {
+export async function awaitScheduledTick(tick, persistHold, timeoutMs = 12 * 60000, holdRetryMs = 30000) {
   const deadline = new AbortController();
   try {
     const result = await Promise.race([tick, wait(timeoutMs, null, { signal: deadline.signal })]);
     if (result !== null) return result;
-    try {
-      await persistHold();
-    } catch (error) {
-      // Retain the runner lock if the hold could not be made durable.
-      await tick.catch(() => {});
-      throw error;
+    const settled = tick.then(() => true, () => true);
+    for (;;) {
+      try { await persistHold(); return null; }
+      catch (error) {
+        // Retain ownership while storage is unavailable. Retry persisting the
+        // hold if a hung browser has still not returned when storage recovers.
+        const retry = new AbortController();
+        try {
+          if (await Promise.race([settled, wait(holdRetryMs, false, { signal: retry.signal })])) throw error;
+        } finally { retry.abort(); }
+      }
     }
-    return null;
   } finally {
     deadline.abort();
   }
 }
 
 export async function runScheduledTick({ root, directory, createAdapter, now = Date.now(), canRun = async () => true,
-  intervalMs }) {
+  intervalMs, browsersClosed = dedicatedBrowsersClosed }) {
   const configFile = path.join(root, 'config.local.json');
   const config = await readJson(configFile, {});
+  const shared = await recoverAutomaticHold(directory, now, browsersClosed);
   if (config.enabled !== true) return { outcome: 'skipped', reason: 'workflow-off' };
   const target = config.scheduleTargetMinutes ?? 30;
   if (!validScheduleTarget(target)) return { outcome: 'skipped', reason: 'invalid-schedule-target' };
   intervalMs ??= () => randomInt(Math.max(5, target - 5) * 60, (target + 5) * 60 + 1) * 1000;
-  const shared = await readBatch(directory);
+  if (shared.hold?.reason === 'site-maintenance' && shared.hold.retryAt > now) {
+    return { outcome: 'skipped', reason: 'maintenance-wait', nextEligibleAt: new Date(shared.hold.retryAt).toISOString() };
+  }
   if (config.accounts?.sister?.enabled === true || shared.window || shared.hold) {
     return runBatchTick({ directory, config, readConfig: () => readJson(configFile), createAdapter, now, canRun, intervalMs });
   }
   const ready = await automationReadiness(directory, config);
   if (!ready.ready) return { outcome: 'skipped', reason: 'validation-required' };
+  const previous = await readJson(path.join(directory, 'budget.json'), null);
+  if (previous && validateBudget(previous).blocked) {
+    const failure = previous.attempts.at(-1);
+    if (!isRecoverableFailure(failure.reason) && !canRecheckNextWindow(failure.reason)) {
+      const check = (await readVerification(directory)).checks.supervisedCycle;
+      if (!(Date.parse(check?.at) > Date.parse(failure.failedAt))) return { outcome: 'skipped', reason: 'account-attention' };
+    }
+  }
   validate(config, true);
   // Running a coordinator tick even during cooldown also reconciles interrupted
   // reservations. No browser launches until an attempt has been reserved.

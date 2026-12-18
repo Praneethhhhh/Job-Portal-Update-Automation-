@@ -7,14 +7,14 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson, acquireLock } from '../src/core.js';
 import { createCycle, runCycle } from '../src/cycle.js';
-import { configurationId } from '../src/verification.js';
+import { configurationId, verifyDryRun } from '../src/verification.js';
 import { activationReadiness, automationReadiness, operationStatus } from '../src/operation.js';
 import { runScheduledTick, acquireRunnerLock } from '../src/scheduler.js';
 import { startDashboard } from '../src/dashboard.js';
 import { WorkflowError } from '../src/errors.js';
 import { chromium } from 'playwright';
 import { accountContext, readBindingFingerprint, verifyAccountIdentity } from '../src/accounts.js';
-import { openBatch, readBatch, writeBatch } from '../src/batch.js';
+import { holdBatch, openBatch, readBatch, writeBatch } from '../src/batch.js';
 import { reserveAttempt } from '../src/budget.js';
 import { readWorkerStatus, workerStatusWriter } from '../src/worker-status.js';
 
@@ -174,6 +174,193 @@ test('site restriction holds both accounts across worker ticks', async () => fix
   assert.equal(manual.reason, 'shared-hold');
   assert.equal(await readJson(path.join(sister.directory, 'budget.json'), null), null);
   assert.deepEqual(launches, ['primary']);
+}));
+
+test('maintenance holds both accounts until the deadline and resumes automatically', async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+  await enableBoth(directory, config, saveConfig);
+  const deadline = start + 120000;
+  let maintenance = true;
+  const tick = now => runScheduledTick({ ...options, now,
+    createAdapter: () => maintenance ? {
+      async readName() { const error = new WorkflowError('site-maintenance', true); error.retryAt = deadline; throw error; },
+      async close() {}
+    } : options.createAdapter()
+  });
+  assert.equal((await tick(start)).reason, 'site-maintenance');
+  assert.equal((await tick(deadline - 1)).reason, 'maintenance-wait');
+  maintenance = false;
+  assert.equal((await tick(deadline)).outcome, 'restored');
+  assert.equal((await readBatch(directory)).hold, null);
+  assert.deepEqual(model.saves, ['Private Name.', 'Private Name']);
+}));
+
+test('browser-close recovery requires confirmed exit and cannot clear an access restriction', async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+  await enableBoth(directory, config, saveConfig);
+  await holdBatch(directory, 'browser-close-unconfirmed');
+  assert.equal((await runScheduledTick({ ...options, browsersClosed: async () => false })).reason, 'shared-hold');
+  assert.equal(model.reads, 0);
+  assert.equal((await runScheduledTick({ ...options, browsersClosed: async () => true })).outcome, 'restored');
+  await holdBatch(directory, 'access-restricted');
+  await holdBatch(directory, 'browser-close-unconfirmed');
+  assert.equal((await readBatch(directory)).hold.reason, 'access-restricted');
+  assert.equal((await runScheduledTick({ ...options, now: start + 3600000, browsersClosed: async () => true })).reason, 'shared-hold');
+}));
+
+test('a durable access restriction survives a failed hold write and a subsequent browser-close failure', async () => fixture(async ({ root, directory, config, saveConfig, options, model }) => {
+  await enableBoth(directory, config, saveConfig);
+  const deadline = start + 600000;
+  const first = await runScheduledTick({ ...options, createAdapter: () => ({
+    async readName() { const error = new WorkflowError('access-restricted'); error.retryAt = deadline; throw error; },
+    async close() { throw new WorkflowError('browser-close-unconfirmed'); }
+  }) });
+  assert.equal(first.reason, 'browser-close-unconfirmed');
+  const hold = (await readBatch(directory)).hold;
+  assert.equal(hold.reason, 'access-restricted');
+  assert.equal(hold.browserExitRequired, true);
+  assert.equal(hold.retryAt, deadline);
+  assert.equal((await runScheduledTick({ ...options, now: start + 61000, browsersClosed: async () => true })).reason, 'shared-hold');
+  assert.equal((await runScheduledTick({ ...options, now: deadline, browsersClosed: async () => true })).reason, 'shared-hold');
+  assert.equal(model.reads, 0);
+  const dashboard = await startDashboard({ root, directory, port: 0, taskStatus, accessKey: null, browsersClosed: async () => true });
+  try {
+    const { data } = await request(`${dashboard.url}/api/status`);
+    const response = await request(`${dashboard.url}/api/resume`, { method: 'POST',
+      headers: { Origin: dashboard.url, 'Content-Type': 'application/json', 'X-CSRF-Token': data.token },
+      body: JSON.stringify({ confirmed: true, holdAt: data.hold.at }) });
+    assert.equal(response.status, 200);
+    assert.equal((await readBatch(directory)).hold, null);
+    assert.equal((await runScheduledTick({ ...options, now: deadline })).account, 'sister');
+    const next = (await readBatch(directory)).window.nextAt;
+    const newRestriction = await runScheduledTick({ ...options, now: next, createAdapter: () => ({
+      async readName() { throw new WorkflowError('access-restricted'); }, async close() {}
+    }) });
+    assert.equal(newRestriction.reason, 'access-restricted');
+    assert.equal((await readBatch(directory)).hold.reason, 'access-restricted');
+  } finally { await dashboard.close(); }
+}));
+
+test('browser-close recovery preserves the inter-account delay even for an attention member', async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+  await enableBoth(directory, config, saveConfig);
+  const first = await runScheduledTick({ ...options, createAdapter: () => ({
+    async readName() { throw new WorkflowError('offline', true); },
+    async close() { throw new WorkflowError('browser-close-unconfirmed'); }
+  }) });
+  assert.equal(first.reason, 'browser-close-unconfirmed');
+  const early = await runScheduledTick({ ...options, now: start + 10000, browsersClosed: async () => true });
+  assert.equal(early.reason, 'attempt-spacing');
+  assert.equal(model.reads, 0);
+  assert.equal((await runScheduledTick({ ...options, now: Date.parse(early.nextEligibleAt), browsersClosed: async () => true })).account, 'sister');
+}));
+
+for (const dual of [false, true]) {
+  test(`a missing maintenance hold is reconstructed from the ${dual ? 'shared' : 'single'} account budget`, async () => fixture(async ({ directory, config, saveConfig, options, model }) => {
+    if (dual) await enableBoth(directory, config, saveConfig);
+    else await saveConfig({ enabled: true });
+    const deadline = start + 600000;
+    let window;
+    if (dual) {
+      const batch = openBatch(await readBatch(directory), { now: start, includeSister: true, intervalMs: () => 2100000 });
+      window = batch.window;
+      const { budget, attempt } = reserveAttempt(null, { now: start, minimumIntervalMinutes: 60, action: 'cycle', batchWindow: window });
+      Object.assign(attempt, { outcome: 'failed', reason: 'site-maintenance', failedAt: new Date(start).toISOString(), retryAt: deadline });
+      window.members.primary = { state: 'reserved', attemptId: attempt.id };
+      await writeBatch(directory, batch);
+      await writeJson(path.join(directory, 'budget.json'), budget);
+    } else {
+      const first = await runScheduledTick({ ...options, createAdapter: () => ({
+        async readName() { const error = new WorkflowError('site-maintenance', true); error.retryAt = deadline; throw error; },
+        async close() {}
+      }) });
+      assert.equal(first.reason, 'site-maintenance');
+    }
+    assert.equal((await runScheduledTick({ ...options, now: start + 61000 })).reason, 'maintenance-wait');
+    assert.equal(model.reads, 0);
+    assert.equal((await runScheduledTick({ ...options, now: deadline - 1 })).reason, 'maintenance-wait');
+    assert.equal((await runScheduledTick({ ...options, now: deadline })).outcome, 'restored');
+    assert.equal((await readBatch(directory)).hold, null);
+  }));
+}
+
+test('expired maintenance is cleared while Off without profile edits and permits read-only validation', async () => fixture(async ({ directory, config, options, model }) => {
+  const batch = await readBatch(directory);
+  batch.hold = { reason: 'site-maintenance', at: start - 120000, retryAt: start - 60000 };
+  await writeBatch(directory, batch);
+  assert.equal((await runScheduledTick(options)).reason, 'workflow-off');
+  assert.equal(model.reads, 0);
+  assert.equal((await readBatch(directory)).hold, null);
+  // Also support verification when no Windows worker is available to clear the
+  // elapsed hold first.
+  await writeBatch(directory, batch);
+  const result = await verifyDryRun({ directory, config, adapter: {
+    async dryRun() { return { outcome: 'dry-run-passed' }; }, async close() {}
+  }, readConfig: async () => config });
+  assert.equal(result.outcome, 'passed');
+  assert.equal((await readBatch(directory)).hold, null);
+}));
+
+test('a closed or uninspectable browser is rechecked only in a new shared window', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const launches = [];
+  let unavailable = true;
+  const tick = now => runScheduledTick({ ...options, now, intervalMs: () => 1500000,
+    createAdapter: (_, { slot }) => {
+      launches.push(slot);
+      return unavailable && slot === 'primary' ? {
+        async readName() { throw new WorkflowError('security-state-unavailable'); }, async close() {}
+      } : options.createAdapter();
+    }
+  });
+  assert.equal((await tick(start)).retryable, false);
+  assert.equal((await tick((await readBatch(directory)).nextAttemptAt)).account, 'sister');
+  unavailable = false;
+  assert.equal((await tick(start + 1500000)).account, 'primary');
+  assert.deepEqual(launches, ['primary', 'sister', 'primary']);
+}));
+
+test('a confirmed login challenge remains blocked across single-account windows', async () => fixture(async ({ saveConfig, options, model }) => {
+  await saveConfig({ enabled: true });
+  const first = await runScheduledTick({ ...options, createAdapter: () => ({
+    async readName() { throw new WorkflowError('authentication-required'); }, async close() {}
+  }) });
+  assert.equal(first.retryable, false);
+  assert.equal((await runScheduledTick({ ...options, now: start + 3600000 })).reason, 'account-attention');
+  assert.equal(model.reads, 0);
+}));
+
+test('a legacy blocked editor timeout resumes pending restoration in the next shared window', async () => fixture(async ({ directory, config, saveConfig, options }) => {
+  await enableBoth(directory, config, saveConfig);
+  const names = { primary: 'Primary', sister: 'Sister' };
+  const saves = [];
+  let unavailable = true;
+  const tick = now => runScheduledTick({ ...options, now, intervalMs: () => 1500000,
+    createAdapter: (_, { slot }) => ({
+      async readName() { return names[slot]; },
+      async saveName(expected, next) {
+        assert.equal(names[slot], expected);
+        if (slot === 'primary' && next === 'Primary' && unavailable) throw new WorkflowError('editor-unavailable');
+        names[slot] = next;
+        saves.push([slot, next]);
+      },
+      async close() {}
+    })
+  });
+  const first = await tick(start);
+  assert.equal(first.retryable, true);
+  const budgetFile = path.join(directory, 'budget.json');
+  const journalFile = path.join(directory, 'pending-cycle.json');
+  const journal = await readJson(journalFile);
+  assert.equal(journal.phase, 'restore-submit-intent');
+  const budget = await readJson(budgetFile);
+  await writeJson(budgetFile, { ...budget, blocked: true });
+  const next = (await readBatch(directory)).nextAttemptAt;
+  assert.equal((await tick(next)).account, 'sister');
+  assert.deepEqual(await readJson(journalFile), journal);
+  unavailable = false;
+  const recovered = await tick(start + 1500000);
+  assert.equal(recovered.account, 'primary');
+  assert.equal(recovered.outcome, 'restored');
+  assert.equal(await readJson(journalFile, null), null);
+  assert.deepEqual(saves.filter(([slot]) => slot === 'primary'), [['primary', 'Primary.'], ['primary', 'Primary']]);
 }));
 
 test('a sister login challenge preserves her recovery while primary remains eligible', async () => fixture(async ({ directory, config, saveConfig, options }) => {
@@ -338,7 +525,7 @@ test('unconfirmed browser close creates a shared hold and stops the next account
     };
   };
   assert.equal((await runScheduledTick({ ...options, createAdapter })).reason, 'browser-close-unconfirmed');
-  assert.equal((await runScheduledTick({ ...options, createAdapter })).reason, 'shared-hold');
+  assert.equal((await runScheduledTick({ ...options, createAdapter, browsersClosed: async () => false })).reason, 'shared-hold');
 }));
 
 test('an interrupted final primary attempt cannot start sister in the reconciliation tick', async () => fixture(async ({ directory, config, saveConfig, options }) => {

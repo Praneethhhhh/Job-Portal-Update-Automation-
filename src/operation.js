@@ -3,12 +3,13 @@ import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readJson, validate, windowsPowerShellPath } from './core.js';
-import { configurationId, currentVerificationStatus } from './verification.js';
+import { configurationId, currentVerificationStatus, readVerification } from './verification.js';
 import { publicCycleStatus } from './cycle.js';
 import { budgetStatus } from './budget.js';
 import { readHistory, summarizeHistory } from './history.js';
 import { validateTestSession } from './test-session.js';
 import { accountContext, dualBindingsReady } from './accounts.js';
+import { canRecheckNextWindow, isRecoverableFailure } from './errors.js';
 
 const execute = promisify(execFile);
 export function taskAllowsLocalWrites(task) {
@@ -120,6 +121,11 @@ const reasons = {
   'browser-minimize-failed': 'Chrome could not be minimized. The attempt stopped before opening the profile.',
   'other-fields-changed': 'Another editor field changed before Save. No save was sent.',
   'editor-changed-before-save': 'The editor changed before Save. No save was sent.',
+  'editor-unavailable': 'The profile editor did not become available. Recovery can retry in an eligible window.',
+  'unexpected-editor': 'The opened editor could not be verified as Basic details.',
+  'network-unavailable': 'Network connection unavailable. The scheduler will retry when eligible.',
+  'site-maintenance': 'Site maintenance response received. Waiting for the retry deadline.',
+  'local-storage-unavailable': 'Local storage was unavailable. Recovery will be retried when eligible.',
   'unexpected-profile-origin': 'Browser left the configured profile site; update stopped',
   'authentication-required': 'Manual login or security check required', 'access-restricted': 'Access restricted; manual attention required',
   'name-conflict': 'Profile changed; manual reconciliation required', 'name-validation-rejected': 'Site rejected the temporary value',
@@ -155,6 +161,10 @@ export async function operationStatus({ root, directory, now = Date.now(), taskS
     const savedBudget = await readJson(path.join(directory, 'budget.json'), null);
     const budget = budgetStatus(savedBudget, now);
     const failure = savedBudget?.attempts.at(-1);
+    const automaticRetry = failure?.outcome === 'failed' && (!savedBudget.blocked ||
+      isRecoverableFailure(failure.reason) || canRecheckNextWindow(failure.reason));
+    const manualAttention = savedBudget?.blocked && !automaticRetry &&
+      !(Date.parse((await readVerification(directory)).checks.supervisedCycle?.at) > Date.parse(failure.failedAt));
     const lastFailure = {
       'unexpected-profile-origin': 'The profile redirected away from the expected site. Check the dedicated login and run supervised validation.',
       'authentication-required': 'The dedicated browser needs sign-in or security verification.',
@@ -172,6 +182,8 @@ export async function operationStatus({ root, directory, now = Date.now(), taskS
     const metrics = historySummary ? await historySummary(now) : summarizeHistory(await readHistory(directory), now);
     return { enabled: config.enabled === true, readiness, scheduler, account, setup, localStateValid: true,
       lastOutcome: ['running', 'success', 'failed'].includes(state.status) ? state.status : 'never-run',
+      automaticRetry: automaticRetry === true,
+      manualAttention: manualAttention === true,
       ...(failure?.outcome === 'failed' && lastFailure ? { lastFailure } : {}),
       pendingCycle: pending.pendingCycle, restorationRequired: pending.restorationRequired,
       ...budget, ...metrics };
